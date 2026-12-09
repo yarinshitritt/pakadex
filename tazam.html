@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8">
   <link rel="icon" type="image/x-icon" href="favicon.ico">
-  <link rel="stylesheet" href="style.css?v=130">
-  <link rel="stylesheet" href="esuk.css?v=130">
-  <link rel="stylesheet" href="kesher.css?v=130">
-  <link rel="stylesheet" href="optic.css?v=130">
-  <link rel="stylesheet" href="modiein.css?v=130">
-  <link rel="stylesheet" href="hipokim.css?v=130">
-  <link rel="stylesheet" href="hadrag.css?v=130">
+  <link rel="stylesheet" href="style.css?v=191">
+  <link rel="stylesheet" href="esuk.css?v=191">
+  <link rel="stylesheet" href="kesher.css?v=191">
+  <link rel="stylesheet" href="optic.css?v=191">
+  <link rel="stylesheet" href="modiein.css?v=191">
+  <link rel="stylesheet" href="hipokim.css?v=191">
+  <link rel="stylesheet" href="hadrag.css?v=191">
   <title>PAKADEX - ענף תצ"מ</title>
 </head>
 <body>
@@ -336,9 +336,9 @@
           <label>טווח שעות:</label>
           <div style="display: flex; align-items: center; gap: 8px;">
             <label for="hipokStartTime" style="font-weight: bold;">מ-</label>
-            <input type="time" id="hipokStartTime" step="1800">
+            <input type="text" id="hipokStartTime" class="clock24" readonly autocomplete="off" inputmode="none" placeholder="--:--" maxlength="5">
             <label for="hipokEndTime" style="font-weight: bold;">עד-</label>
-            <input type="time" id="hipokEndTime" step="1800">
+            <input type="text" id="hipokEndTime" class="clock24" readonly autocomplete="off" inputmode="none" placeholder="--:--" maxlength="5">
           </div>
         </div>
         
@@ -480,7 +480,8 @@
       if (!container) return;
       container.innerHTML = '';
 
-      for (let offset = 2; offset >= -2; offset--) {
+      const half = (typeof _weekBarHalfSpan === 'function') ? _weekBarHalfSpan(container) : 2;
+      for (let offset = half; offset >= -half; offset--) {
         let week = currentWeek + offset;
         let year = currentYear;
         if (week < 1) { const prevYearWeeks = (typeof getWeeksInYear === 'function') ? getWeeksInYear(year - 1) : 52; week += prevYearWeeks; year--; }
@@ -491,6 +492,7 @@
         btn.textContent = `${week} (${year})`;
         btn.onclick = () => loadWeek(year, week);
         if (week === currentWeek && year === currentYear) btn.classList.add('active-week');
+        if (typeof _isRealCurrentWeek === 'function' && _isRealCurrentWeek(week, year)) { btn.classList.add('real-current-week'); btn.title = 'השבוע הנוכחי'; }
         container.appendChild(btn);
       }
     }
@@ -583,10 +585,11 @@
       }
     });
   </script>
-  <script src="config.js?v=130"></script>
-  <script src="sharepointService.js?v=130"></script>
-  <script src="auth.js?v=130"></script>
-  <script src="script.js?v=130"></script>
+  <script src="config.js?v=191"></script>
+  <script src="sharepointService.js?v=191"></script>
+  <script src="auth.js?v=191"></script>
+  <script src="script.js?v=191"></script>
+  <script src="timepicker.js?v=191"></script>
 
 </body>
 </html>

@@ -123,12 +123,27 @@ function _handleStorageWriteFailure(err) {
  * @param {string} key - מפתח השמירה
  * @param {*} data - אובייקט הנתונים (לא מחרוזת)
  */
+/**
+ * שמירה רק אם התוכן השתנה: מעבר שבוע שכותב מחדש טבלאות שלא נערכו מעמיס על השרת, והעותק המקומי (שאולי ישן) היה דורס
+ * שינוי שמישהו אחר כתב בינתיים. אם הערך זהה למה שכבר שמור מקומית (ואינו ממתין בתור/באוויר) - אין מה לכתוב.
+ */
+function persistIfChanged(key, data) {
+  try {
+    const cur = localStorage.getItem(key);
+    const waiting = typeof DataService !== 'undefined'
+      && (Object.prototype.hasOwnProperty.call(DataService._syncQueue || {}, key) || Object.prototype.hasOwnProperty.call(DataService._inflight || {}, key));
+    if (cur !== null && !waiting && cur === JSON.stringify(data)) return Promise.resolve(true);
+  } catch (e) { /* כותבים כרגיל */ }
+  return persist(key, data);
+}
+
 function persist(key, data) {
   if (typeof DataService !== 'undefined') {
-    DataService.setItem(key, data);
-  } else {
-    try { localStorage.setItem(key, JSON.stringify(data)); } catch (e) { _handleStorageWriteFailure(e); }
+    // מחזירה את ההבטחה של השמירה (המקומית כבר בוצעה סינכרונית) - מי שצריך לחכות לשרת יכול ל-await
+    return DataService.setItem(key, data);
   }
+  try { localStorage.setItem(key, JSON.stringify(data)); } catch (e) { _handleStorageWriteFailure(e); }
+  return Promise.resolve(true);
 }
 
 /* =========================================================
@@ -139,6 +154,170 @@ function persist(key, data) {
 /** האם העמוד נמצא כרגע במצב צפייה בלבד */
 function isReadOnlyMode() {
   return document.body.classList.contains('readonly-mode');
+}
+
+/* =========================================================
+   הרשאה לפי עמודה (מ"פים): בעמוד היחידה המשתמש עורך רק את העמודות (הפלוגות) שהורשו לו - בטבלאות
+   הדרישה של קשר/אופטיקה/מודיעין. כל השאר בעמוד לקריאה בלבד, בלי "שמור ומוכן לייבוא" (משתמש עם הרשאה כללית
+   מפיץ). העמודות המורשות מודגשות בצבע. העמודות עצמן דינמיות לפי מבנה הפלוגות של השבוע המוצג.
+========================================================= */
+function getColumnRestriction() {
+  return (typeof AUTH !== 'undefined' && AUTH.columnRestriction) ? AUTH.columnRestriction() : null;
+}
+function isColumnMode() { return !!getColumnRestriction(); }
+
+/** טבלאות הדרישה של יחידה (קשר/אופטיקה/מודיעין) */
+function _isUnitDataTableId(tableId) {
+  return typeof CO_UNIT_TABLES !== 'undefined' && CO_UNIT_TABLES.some(u => tableId === u.kesher || tableId === u.optic || tableId === u.req);
+}
+
+/** האם מותר למשתמש עם הרשאה לפי עמודה לערוך את השדה */
+function _columnInputAllowed(input, restriction) {
+  const table = input.closest('table');
+  if (!table || !_isUnitDataTableId(table.id)) return false;
+  const td = input.closest('td');
+  if (td && td.dataset.ck) return restriction.has(td.dataset.ck);
+  if (input.dataset.lbl !== undefined) {
+    // תיאור השורה במודיעין משותף לכל הפלוגות: מותר רק בשורה שאף פלוגה אחרת לא משתמשת בה, וגם אז רק בשורה
+    // ריקה או בשורה שהמשתמש פתח
+    const cells = Array.from(input.closest('tr').querySelectorAll('td[data-ck]'));
+    const value = (c) => { const i = c.querySelector('.cell-input'); return i ? i.value.trim() : ''; };
+    if (cells.some(c => !restriction.has(c.dataset.ck) && value(c) !== '')) return false;
+    return input.value.trim() === '' || input._ownLabel === true || _isOwnItemRow(input);
+  }
+  return false;
+}
+
+const _COLUMN_UNLOCKED_AREAS = '#top-nav-placeholder, #side-nav-placeholder, .modal-nav';
+/* ההגבלה לפי עמודה חלה על טבלאות הדרישה (קשר/אופטיקה/מודיעין) בלבד. מענים רפואיים, שעות שק"ם ושיבוץ כיתות פתוחים
+   לעריכה כרגיל. */
+const _COLUMN_FREE_AREAS = '#hipok, #hipokModalOverlay, #chadrag, #shekem';
+
+function _applyColumnLock(el, restriction) {
+  if (el.type === 'hidden' || el.id === 'weekInput' || el.id === 'weekInputOptic' || el.closest(_COLUMN_UNLOCKED_AREAS)
+    || el.closest(_COLUMN_FREE_AREAS)) return;
+  const ok = _columnInputAllowed(el, restriction);
+  if (el.tagName === 'SELECT') el.disabled = !ok;
+  else el.readOnly = !ok;
+}
+
+/** נועלת את כל מה שלא בעמודות המורשות, ומדגישה את העמודות המורשות */
+function _applyColumnLocks(root) {
+  const restriction = getColumnRestriction();
+  if (!restriction) return;
+  (root || document).querySelectorAll('input, textarea, select').forEach(el => _applyColumnLock(el, restriction));
+  _highlightPermittedColumns(restriction);
+}
+
+function _highlightPermittedColumns(restriction) {
+  document.querySelectorAll('table').forEach(table => {
+    const desc = _coDesc(table.id);
+    if (!desc || !(desc.kind === 'hk' || _isUnitDataTableId(table.id)) || !table.tHead) return;
+    // כותרת טבלת הקצאות נבנית לפי השבוע גם כשעוד אין נתונים להצגה (כדי שתהיה ניתנת להדגשה)
+    if (desc.kind === 'hk') _coEnsureHkHead(table, desc, currentWeek, currentYear);
+    const nameRow = table.tHead.rows[table.tHead.rows.length - 1];
+    const indexes = new Set();
+    Array.from(nameRow.cells).forEach(th => {
+      const on = !!th.dataset.ck && restriction.has(th.dataset.ck);
+      th.classList.toggle('col-permitted', on);
+      if (on) indexes.add(th.cellIndex);
+    });
+    Array.from(table.tBodies).forEach(tb => Array.from(tb.rows).forEach(tr => Array.from(tr.cells).forEach(td => {
+      const on = td.dataset.ck ? restriction.has(td.dataset.ck) : (desc.kind === 'hk' && indexes.has(td.cellIndex));
+      td.classList.toggle('col-permitted', on);
+    })));
+  });
+}
+
+// מעבר בין לשוניות/תצוגות בעמוד היחידה (בלחיצה) בונה חלקים חדשים - מדגישים ונועלים אותם אחרי שנבנו
+document.addEventListener('click', () => { if (isColumnMode()) setTimeout(() => _applyColumnLocks(), 700); });
+
+// שדה שנוצר דינמית (שורה חדשה וכו') ננעל ברגע שמנסים להיכנס אליו, גם אם עוד לא ננעל
+document.addEventListener('focusin', (e) => {
+  const restriction = getColumnRestriction();
+  if (!restriction || !e.target || !e.target.matches || !e.target.matches('input, textarea')) return;
+  _applyColumnLock(e.target, restriction);
+  if (e.target.dataset.lbl !== undefined && !e.target.readOnly) e.target._ownLabel = true;
+}, true);
+
+/** שם תצוגה של עמודה (פלוגה) בגדוד */
+function getColumnLabel(bn, ck) {
+  const base = CO_BASE[bn];
+  if (!base) return ck;
+  if (ck[0] === 'x') {
+    const c = getCompanyRoster().added.find(a => a.bn === bn && a.id === ck.slice(1));
+    return c ? c.name : 'פלוגה שנמחקה';
+  }
+  const j = +ck.slice(1);
+  const name = base.kesher[j];
+  if (name === undefined) return ck;
+  if (j < base.hq) return base.optic[j] && base.optic[j] !== name ? `${name} / ${base.optic[j]}` : name;
+  const alias = base.modiein[j - base.hq];
+  return alias && alias !== name ? `${name} (${alias})` : name;
+}
+
+/**
+ * העמודות (פלוגות) של גדוד שאפשר להרשות: כל מה שקיים מהשבוע הנוכחי ועד סוף השנה הבאה (כולל פלוגות שהמנהל
+ * הוסיף, עם ציון הטווח), לפי סדר ההצגה. keep - מזהים שכבר מורשים ויוצגו גם אם כבר לא קיימים.
+ * @returns {Array<{ck: string, label: string, tag: string}>}
+ */
+function getUnitColumnOptions(bn, keep) {
+  const kept = keep || new Set();
+  const base = CO_BASE[bn];
+  if (!base) return [];
+  const roster = getCompanyRoster();
+  const now = getCurrentWeekAndYear();
+  const start = { w: now.week, y: now.year };
+  const weeks = [];
+  for (let i = 0; i <= 104; i++) weeks.push(_coAddWeeks(start, i));
+  const nowOrd = _coOrd(start.w, start.y);
+  const found = new Map();
+  base.kesher.forEach((name, j) => {
+    const ck = 'b' + j;
+    const hidden = weeks.map(wk => _coIsHiddenAt(roster, bn, j, _coOrd(wk.w, wk.y)));
+    if (hidden.every(Boolean) && !kept.has(ck)) return;
+    let tag = '';
+    if (hidden.every(Boolean)) tag = 'לא קיימת כרגע';
+    else if (hidden[0]) tag = `חוזרת משבוע ${weeks[hidden.indexOf(false)].w}`;
+    else if (hidden.indexOf(true) > 0) tag = `עד ${_coWeekLabel(weeks[hidden.indexOf(true) - 1])}`;
+    found.set(ck, { ck, label: getColumnLabel(bn, ck), tag });
+  });
+  roster.added.filter(c => c.bn === bn).forEach(c => {
+    const ck = 'x' + c.id;
+    const ended = c.to && _coOrd(c.to.w, c.to.y) < nowOrd;
+    if (ended && !kept.has(ck)) return;
+    let tag = 'נוספה ע"י המנהל';
+    if (ended) tag = 'הסתיימה';
+    else if (_coOrd(c.from.w, c.from.y) > nowOrd) tag += `, מ${_coWeekLabel(c.from)}`;
+    else if (c.to) tag += `, עד ${_coWeekLabel(c.to)}`;
+    found.set(ck, { ck, label: c.name, tag });
+  });
+  kept.forEach(ck => { if (!found.has(ck)) found.set(ck, { ck, label: getColumnLabel(bn, ck), tag: 'לא קיימת כרגע' }); });
+  const plan = _coBuildPlan(CO_DESCS[CO_UNIT_TABLES.find(u => u.bn === bn).kesher], getCompanyLayout(start.w, start.y));
+  const rank = new Map(plan.cols.filter(c => c.t === 'co').map((c, i) => [c.ok, i]));
+  return Array.from(found.values()).map((o, i) => ({ o, i, r: rank.has(o.ck) ? rank.get(o.ck) : 1000 }))
+    .sort((a, b) => (a.r - b.r) || (a.i - b.i)).map(x => x.o);
+}
+
+/** הודעה בראש עמוד היחידה למשתמש עם הרשאה לפי עמודה */
+function _showColumnModeNotice(restriction) {
+  const host = document.getElementById('bakashot');
+  if (!host) return;
+  let box = document.getElementById('column-mode-notice');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'column-mode-notice';
+    box.className = 'column-mode-notice';
+    host.insertBefore(box, host.firstChild);
+  }
+  const bn = AUTH.PAGE_UNIT[AUTH.currentPage()];
+  const layout = getCompanyLayout(currentWeek, currentYear);
+  const plan = bn ? _coBuildPlan(CO_DESCS[CO_UNIT_TABLES.find(u => u.bn === bn).kesher], layout) : { cols: [] };
+  const names = plan.cols.filter(c => c.t === 'co' && restriction.has(c.ok)).map(c => getColumnLabel(bn, c.ok));
+  const text = names.length
+    ? `🔒 הרשאה לפי עמודה: בטבלאות הדרישה אפשר לערוך רק את העמודות המודגשות: ${names.join(', ')}. מענים רפואיים, שעות שק"ם ושיבוץ כיתות פתוחים לעריכה. כל השינויים נשמרים אוטומטית לקבוצה, ו"שמור ומוכן לייבוא" מתבצע ע"י משתמש עם הרשאה כללית ליחידה.`
+    : '🔒 הרשאה לפי עמודה: בשבוע הזה אין בטבלאות הדרישה עמודה שמורשית לך לעריכה. מענים רפואיים, שעות שק"ם ושיבוץ כיתות פתוחים לעריכה, ונשמרים אוטומטית לקבוצה. "שמור ומוכן לייבוא" מתבצע ע"י משתמש עם הרשאה כללית ליחידה.';
+  if (box.textContent !== text) box.textContent = text;
 }
 
 /**
@@ -153,6 +332,12 @@ function applyPermissions() {
 
   const canEdit = AUTH.canEditPage();
   document.body.classList.toggle('readonly-mode', !canEdit);
+  const restriction = getColumnRestriction();
+  document.body.classList.toggle('column-mode', !!restriction);
+  if (restriction) {
+    _showColumnModeNotice(restriction);
+    _applyColumnLocks();
+  }
   // סימוני "שינויים שטרם הופצו" (כתום) מוצגים למנהל בלבד
   document.body.classList.toggle('hide-conflict-overlap', session.role !== 'admin');
   // גריד השיבוץ בחדר"ג/שק"ם (גרירה, שינוי גודל, צביעה, הדבקה) נעול למנהל בלבד - גם עורך
@@ -170,7 +355,7 @@ function applyPermissions() {
 
   // הסתרת כפתורי הפעולה
   const actionSelectors = [
-    '#global-export-btn', '.add-row-btn', '.table-import-btn', '.week-copy-btn',
+    '#global-export-btn', '.add-row-btn', '.table-import-btn', '.master-import-all-btn', '.week-copy-btn',
     '.undo-btn', '.status-btn', '.row-delete-icon', '.row-drag-handle',
     '.color-picker-toggle', '.hipok-choice-btn', '.btn-approve', '.btn-reject',
     '.hipok-delete-btn', '#openHipokModalBtn', '.excel-upload-btn'
@@ -531,7 +716,7 @@ function renderNavbars() {
           <span class="user-chip-role">${AUTH.roleLabel(session)}</span>
         </div>
         ${AUTH.canManageUsers()
-          ? '<button class="user-chip-btn" onclick="clearViewedWeek(); clearViewedCategory(); window.location.href=\'users.html\'" title="ניהול הרשאות">👥</button>'
+          ? '<button class="user-chip-btn" onclick="clearViewedCategory(); window.location.href=\'users.html\'" title="ניהול הרשאות">👥</button>'
           : ''}
       </div>
       <div class="support-note" title="פרטי קשר לתקלות">
@@ -560,7 +745,8 @@ function renderNavbars() {
     // כפתורי בטל/בצע-שוב (אפיון 1.4)
     const undoRedoBlock = `
       <button class="undo-btn" onclick="doUndo()" title="בטל (Ctrl+Z)">↶</button>
-      <button class="undo-btn" onclick="doRedo()" title="בצע שוב (Ctrl+Y)">↷</button>`;
+      <button class="undo-btn" onclick="doRedo()" title="בצע שוב (Ctrl+Y)">↷</button>
+      <button class="undo-btn" onclick="openShortcutsHelp()" title="קיצורי מקלדת בטבלאות">⌨️</button>`;
 
     // מרכז התראות - פעמון (אפיון 1.8)
     const bellBlock = `
@@ -656,10 +842,10 @@ function renderNavbars() {
           <span>${emoji}</span> <span class="sidebar-text">${label}</span>
         </button>
         <div id="subMenu_${key}" class="submenu ${isActive ? 'show' : ''}">
-          <button class="sidebar-btn ${isActive && !isHaktzaotView ? 'active' : ''}" onclick="clearViewedWeek(); window.location.href='${key}.html?view=bakashot'">
+          <button class="sidebar-btn ${isActive && !isHaktzaotView ? 'active' : ''}" onclick="window.location.href='${key}.html?view=bakashot'">
             <span class="sidebar-text">דרישות</span>
           </button>
-          <button class="sidebar-btn ${isActive && isHaktzaotView ? 'active' : ''}" onclick="clearViewedWeek(); window.location.href='${key}.html?view=haktzaot'">
+          <button class="sidebar-btn ${isActive && isHaktzaotView ? 'active' : ''}" onclick="window.location.href='${key}.html?view=haktzaot'">
             <span class="sidebar-text">הקצאות</span>
           </button>
         </div>`;
@@ -674,11 +860,11 @@ function renderNavbars() {
         <button class="sidebar-btn ${isMain ? 'active' : ''}" onclick="clearViewedWeek(); clearViewedCategory(); window.location.href='index.html'">
           <span>🏠</span> <span class="sidebar-text">ראשי</span>
         </button>
-        <button class="sidebar-btn ${isTabels ? 'active' : ''}" onclick="clearViewedWeek(); clearViewedCategory(); window.location.href='kesher.html'">
+        <button class="sidebar-btn ${isTabels ? 'active' : ''}" onclick="clearViewedCategory(); window.location.href='kesher.html'">
           <span>📊</span> <span class="sidebar-text">טבלאות</span>
         </button>
         ${(typeof AUTH !== 'undefined' && AUTH.canManageUsers()) ? `
-        <button class="sidebar-btn ${currentPage.includes('users') ? 'active' : ''}" onclick="clearViewedWeek(); clearViewedCategory(); window.location.href='users.html'">
+        <button class="sidebar-btn ${currentPage.includes('users') ? 'active' : ''}" onclick="clearViewedCategory(); window.location.href='users.html'">
           <span>👥</span> <span class="sidebar-text">ניהול הרשאות</span>
         </button>` : ''}
 
@@ -747,7 +933,9 @@ function getWeeksInYear(year) {
  * @returns {{week: number, year: number}} אובייקט המכיל את השבוע והשנה
  */
 function getCurrentWeekAndYear() {
-  const info = getISOWeekInfo(new Date());
+  // השבוע בטבלאות מתחיל ביום ראשון (ראו _getWeekStartDate), לא ביום שני כמו בתקן ISO: ביום ראשון כבר "השבוע" הבא
+  const now = new Date();
+  const info = getISOWeekInfo(now.getDay() === 0 ? new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1) : now);
   const maxWeek = getWeeksInYear(info.year);
   return { week: Math.min(Math.max(info.week, 1), maxWeek), year: info.year };
 }
@@ -803,10 +991,25 @@ function getActiveTables() {
 /**
  * שומרת את כל נתוני הטבלאות, המענים הרפואיים, החדר"ג והשק"ם עבור השבוע והשנה הנוכחיים ב-DataService (SharePoint / Local).
  */
+// מצב "עריכה מרוכזת" (מחיקת טווח משבצות): כל שדה שמתנקה מפעיל את אותם מאזיני input כמו הקלדה
+// רגילה, אבל השמירה בפועל (כתיבה לכל הטבלאות מול SharePoint) נדחית ומתבצעת פעם אחת בסוף.
+let _bulkClearing = false;
+let _bulkSavePending = false;
+let _bulkPubCache = null;
+
 async function saveCurrentWeek() {
+  if (_bulkClearing) { _bulkSavePending = true; return; }
+  if (typeof _rowSaveBlock !== 'undefined' && _rowSaveBlock) return;   // מבנה השורות בדיסק כבר חדש וה-DOM עוד ישן (ראו _rowOpRefreshUI)
   const tables = getActiveTables();
+  // טבלאות הדרישה של יחידה: אוספים קודם את כל השינויים (באותו רגע, לפני כל await) ורק אז שולחים
+  const unitSaves = tables.map(tableId => {
+    const table = _isUnitDataTableId(tableId) ? document.getElementById(tableId) : null;
+    if (!table || (_coDesc(tableId) && !table._coReady)) return null;
+    return _saveUnitTable(tableId, table, tableWeeks[tableId] || { week: currentWeek, year: currentYear });
+  }).filter(Boolean);
+  let savedRowTable = false;
   for (const tableId of tables) {
-    const table = document.getElementById(tableId);
+    const table = _isUnitDataTableId(tableId) ? null : document.getElementById(tableId);
     if (table) {
       // טבלה בעלת מבנה עמודות דינמי שעדיין לא נטענה במלואה לשבוע שמוצג (מבנה שנבנה מחדש וריק,
       // או מעבר שבוע שהטעינה שלו עוד לא הסתיימה) - אסור לשמור את תוכן ה-DOM שלה כרגע, אחרת
@@ -814,18 +1017,548 @@ async function saveCurrentWeek() {
       if (_coDesc(tableId) && !table._coReady) continue;
       const tw = tableWeeks[tableId] || { week: currentWeek, year: currentYear };
       const key = getStorageKey(tableId, tw.week, tw.year);
-      const data = readTableData(tableId);
+      if (_tableLoadFailed[key]) continue;   // הטבלה לא נטענה מהשרת - המסך שלה ריק ולא נכתב בחזרה
+      // משתמש בלי הרשאת עריכה (צפייה / יחידה) רואה את העותק המפורסם: כתיבתו חזרה הייתה דורסת את הטיוטה של המנהל
+      if (isReadOnlyMode()) continue;
+      let data = readTableData(tableId);
+      // המסך נבנה מרשימת אמצעים ישנה (אמצעי נוסף/נמחק ממחשב אחר): ממפים את הערכים לרשימה העדכנית לפי שם האמצעי
+      const stale = _staleScreenRows(tableId, table, tw);
+      if (stale) {
+        data = _alignScreenData(data, stale);
+        _noteStaleScreen(table, stale);
+      } else if (_rowTableInfo(tableId) && table.tBodies[0] && table.tBodies[0]._rowNames) {
+        table.tBodies[0]._lastSaveAt = Date.now();
+        savedRowTable = true;
+      }
       if (typeof DataService !== 'undefined') {
-        await DataService.setItem(key, data);
+        await persistIfChanged(key, data);
       } else {
         localStorage.setItem(key, JSON.stringify(data));
       }
     }
   }
+  // ייתכן שהרשימה השתנתה ממחשב אחר ועוד לא ידענו על זה: בודקים מיד אחרי השמירה ומתקנים אם צריך
+  if (savedRowTable) _verifyRowListsSoon();
+  await Promise.all(unitSaves);
   
   if (typeof saveHipokData === 'function') await saveHipokData();
   if (typeof saveHadragTables === 'function') await saveHadragTables();
   if (typeof saveShekemTables === 'function') await saveShekemTables();
+}
+
+/* ---------- שמירת טבלאות הדרישה של יחידה ----------
+   כמה אנשים (למשל מ"פים עם הרשאה לפי עמודה, ובעל הרשאה כללית) עורכים את אותה טבלה במקביל. לכן:
+   - נשמרים רק התאים שהשתנו, ממוזגים מעל העותק שבשרת עצמו (לא העותק המקומי).
+   - תאים שעוד לא אושרו בשרת נשמרים בנפרד (גם אחרי רענון) ונשלחים שוב עם מיזוג מחדש - לא כקובץ שלם בתור.
+   - אחרי הכתיבה בודקים שלא נדרסה (שמירה מקבילה, או הוספה/מחיקה של אמצעי ע"י המנהל באותו רגע) ומתקנים.
+   - במודיעין: שורת פריט חדשה שמישהו אחר תפס באותו רגע עוברת לשורה הפנויה הבאה. */
+const UNIT_PENDING_KEY = 'pakadex_unit_pending';     // תאים שעוד לא אושרו בשרת
+const UNIT_OWN_ROWS_KEY = 'pakadex_own_item_rows';   // שורות מודיעין שנפתחו במכשיר הזה (מותר לערוך את תיאורן)
+const _unitPending = {};      // key -> { cells, rows, week, year, tableId, newRows, attempt }
+const _unitFlushChain = {};
+const _unitWriteSeq = {};
+const _unitRetryTimer = {};
+const _unitRowRedirect = {};  // key -> {שורה: שורה חדשה} - שורות שהוזזו ועוד לא נטענו מחדש על המסך
+const _unitClaims = {};       // key -> {שורה: {cells, until}} - כל מה שכתבנו לאחרונה בשורת פריט חדשה
+const UNIT_CLAIM_MS = 30000;
+const _unitRecent = {};       // key -> {תא: {last, older, at}} - מה כתבנו לאחרונה, לזיהוי חזרה לגרסה ישנה
+const UNIT_RECENT_MS = 20000;
+/* בקובץ מודיעין של יחידה, לכל שורת פריט חדשה נשמר מי פתח אותה: {שורה: {t: מזהה המכשיר, k: התאים שכתב,
+   seen: מי שפתח אותה קודם והוא ראה}}. כך מבדילים בין שני אנשים שפתחו את אותה שורה בלי לראות זה את זה (מעבירים את
+   השורה) לבין עריכה רגילה של מי שכן ראה אותה, כמו תיקון כתיב (לא נוגעים). */
+const UNIT_ROW_OWNERS = '__new';
+let _unitClientIdValue = null;
+function _unitClientId() {
+  if (_unitClientIdValue) return _unitClientIdValue;
+  try { _unitClientIdValue = localStorage.getItem('pakadex_client_id'); } catch (e) { /* ignore */ }
+  if (!_unitClientIdValue) {
+    _unitClientIdValue = 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    try { localStorage.setItem('pakadex_client_id', _unitClientIdValue); } catch (e) { /* ignore */ }
+  }
+  return _unitClientIdValue;
+}
+
+/** מעדכנת ב-merged את בעלי שורות הפריט לפני כתיבה */
+function _stampRowOwners(key, merged, latest, batch, created, N) {
+  const me = _unitClientId();
+  const owners = Object.assign({}, latest[UNIT_ROW_OWNERS] || {});
+  const rows = new Set(Object.keys(batch).map(k => _modieinCellRow(k, N)).filter(r => r >= 1));
+  rows.forEach(r => {
+    const keys = Object.keys(batch).filter(k => _modieinCellRow(k, N) === r);
+    const prev = owners[r];
+    if (created.includes(r)) {
+      const mine = !!prev && prev.t === me;
+      const seen = !prev ? [] : (mine ? prev.seen || [] : [prev.t].concat(prev.seen || []).slice(0, 8));
+      owners[r] = { t: me, k: Array.from(new Set((mine ? prev.k || [] : []).concat(keys))), seen };
+    } else if (prev && prev.t === me) {
+      owners[r] = Object.assign({}, prev, { k: Array.from(new Set((prev.k || []).concat(keys))) });
+    } else if (!prev && _unitClaims[key] && _unitClaims[key][r]) {
+      owners[r] = { t: me, k: keys, seen: [] };   // הסימון שלנו נדרס בכתיבה ישנה - מחזירים אותו
+    }
+  });
+  if (Object.keys(owners).length) merged[UNIT_ROW_OWNERS] = owners;
+}
+let _unitFlushBusy = 0;
+window.addEventListener('beforeunload', (e) => { if (_unitFlushBusy > 0) { e.preventDefault(); e.returnValue = ''; } });
+window.addEventListener('online', () => Object.keys(_unitPending).forEach(k => _flushUnitKey(k)));
+
+function _persistUnitPending() {
+  try {
+    const out = {};
+    Object.keys(_unitPending).forEach(k => { if (_unitPending[k] && Object.keys(_unitPending[k].cells).length) out[k] = _unitPending[k]; });
+    localStorage.setItem(UNIT_PENDING_KEY, JSON.stringify(out));
+  } catch (e) { /* ignore */ }
+}
+(function _restoreUnitPending() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(UNIT_PENDING_KEY) || '{}');
+    Object.keys(saved || {}).forEach(k => { if (saved[k] && saved[k].cells) _unitPending[k] = saved[k]; });
+  } catch (e) { /* ignore */ }
+})();
+
+/** יש תאים שעוד לא הגיעו לשרת (למשל בלי חיבור) */
+function _hasUnsentUnitCells() {
+  return Object.keys(_unitPending).some(k => Object.keys(_unitPending[k].cells).length > 0);
+}
+
+/* כל קובץ נתונים של טבלת קשר/אופטיקה של גדוד זוכר (ROWS_META) לפי איזו רשימת אמצעים הוא מסודר. כך הסדר מגיע יחד
+   עם הנתונים: גם כשקובץ רשימת האמצעים וקובץ הנתונים מגיעים לשרת בסדר אחר, לא ממפים לפי רשימה לא תואמת. */
+const ROWS_META = '__rows';
+function _isUnitRowTable(tableId) { return _isUnitDataTableId(tableId) && !!_rowTableInfo(tableId); }
+
+/** הנתונים (לפי data.__rows) מסודרים מחדש לפי הרשימה list. בלי __rows או כשהיא זהה - מוחזרים כמו שהם. */
+function _alignDataToList(data, list, cols) {
+  if (!data || !Array.isArray(data[ROWS_META]) || !Array.isArray(list) || JSON.stringify(data[ROWS_META]) === JSON.stringify(list)) return data;
+  const out = _alignScreenData(data, { built: data[ROWS_META], now: list, cols });
+  out[ROWS_META] = list.slice();
+  return out;
+}
+
+/* --- שורות בטבלת מודיעין: מפתח -> שורה --- */
+function _isModieinReq(tableId) {
+  const d = _coDesc(tableId);
+  return !!d && d.kind === 'modiein' && _isUnitDataTableId(tableId);
+}
+function _modieinCellRow(k, N) {
+  const m = /^x\d+_(\d+)$/.exec(k);
+  if (m) return +m[1];
+  if (!/^\d+$/.test(k)) return -1;
+  return +k < N ? 0 : 1 + Math.floor((+k - N) / (N + 1));
+}
+function _modieinLabelKey(r, N) { return String(N + (r - 1) * (N + 1)); }
+function _modieinMoveKey(k, from, to, N) {
+  const m = /^(x\d+)_\d+$/.exec(k);
+  return m ? `${m[1]}_${to}` : String(+k + (to - from) * (N + 1));
+}
+function _modieinRowKeys(data, r, N) {
+  return Object.keys(data).filter(k => _modieinCellRow(k, N) === r && String(data[k] === undefined || data[k] === null ? '' : data[k]).trim() !== '');
+}
+function _freeModieinRow(server, cells, N) {
+  let r = 1;
+  while (_modieinRowKeys(server, r, N).length || Object.keys(cells).some(k => _modieinCellRow(k, N) === r)) r++;
+  return r;
+}
+
+function _rememberOwnRow(key, r) {
+  try {
+    const all = JSON.parse(localStorage.getItem(UNIT_OWN_ROWS_KEY) || '{}') || {};
+    if (!(all[key] || []).includes(r)) all[key] = (all[key] || []).concat(r);
+    localStorage.setItem(UNIT_OWN_ROWS_KEY, JSON.stringify(all));
+  } catch (e) { /* ignore */ }
+}
+function _isOwnItemRow(input) {
+  const table = input.closest('table');
+  const tr = input.closest('tr');
+  if (!table || !tr) return false;
+  const tw = tableWeeks[table.id] || { week: currentWeek, year: currentYear };
+  try {
+    const all = JSON.parse(localStorage.getItem(UNIT_OWN_ROWS_KEY) || '{}') || {};
+    return (all[getStorageKey(table.id, tw.week, tw.year)] || []).includes(tr.sectionRowIndex);
+  } catch (e) { return false; }
+}
+
+/** התאים שהשתנו על המסך מאז הטעינה/השמירה האחרונה (ובהרשאה לפי עמודה - רק בעמודות המורשות) */
+function _collectUnitChanges(tableId, table, tw) {
+  const snap = table._snap;
+  if (!snap || snap.id !== tw.week + '_' + tw.year) return { changes: {}, newRows: [] };
+  const desc = _coDesc(tableId);
+  const inputs = desc ? _coKeyedInputs(table, desc) : Array.from(table.querySelectorAll('.cell-input')).map((input, key) => ({ input, key }));
+  const restriction = getColumnRestriction();
+  const found = [];
+  const present = new Set();
+  inputs.forEach(({ input, key }) => {
+    const k = String(key);
+    present.add(k);
+    if (input.value === String(snap.values[k] === undefined ? '' : snap.values[k])) return;
+    if (restriction && !_columnInputAllowed(input, restriction)) return;
+    found.push([k, input.value]);
+  });
+  // תאים שנעלמו מהמסך (שורות שהוסרו) - מתרוקנים. בהרשאה לפי עמודה לא מוחקים תאים
+  if (!restriction) {
+    Object.keys(snap.values).forEach(k => {
+      if (!present.has(k) && String(snap.values[k]).trim() !== '') found.push([k, '']);
+    });
+  }
+  // מודיעין: שורות שהיו ריקות לגמרי לפני השינוי הזה = פריט חדש (חשוב אם מישהו אחר פותח את אותה שורה)
+  const newRows = [];
+  if (_isModieinReq(tableId)) {
+    const N = desc.baseN;
+    new Set(found.filter(([, v]) => v.trim() !== '').map(([k]) => _modieinCellRow(k, N))).forEach(r => {
+      if (r >= 1 && !_modieinRowKeys(snap.values, r, N).length) newRows.push(r);
+    });
+  }
+  const changes = {};
+  found.forEach(([k, v]) => { changes[k] = v; snap.values[k] = v; });
+  return { changes, newRows };
+}
+
+function _saveUnitTable(tableId, table, tw) {
+  const key = getStorageKey(tableId, tw.week, tw.year);
+  let { changes, newRows } = _collectUnitChanges(tableId, table, tw);
+  // שורה שהוזזה (ועוד מוצגת במקומה הישן על המסך) - ההקלדות בה שייכות למקום החדש
+  const redirect = _unitRowRedirect[key];
+  if (redirect && _isModieinReq(tableId)) {
+    const N = _coDesc(tableId).baseN;
+    const moved = {};
+    Object.keys(changes).forEach(k => {
+      const r = _modieinCellRow(k, N);
+      moved[redirect[r] !== undefined ? _modieinMoveKey(k, r, redirect[r], N) : k] = changes[k];
+    });
+    changes = moved;
+    newRows = newRows.filter(r => redirect[r] === undefined);
+  }
+  if (Object.keys(changes).length) {
+    const info = _rowTableInfo(tableId);
+    const rows = (info && table.tBodies[0] && table.tBodies[0]._rowNames) || null;
+    let pending = _unitPending[key];
+    if (pending && rows && pending.rows && JSON.stringify(pending.rows) !== JSON.stringify(rows)) {
+      pending.cells = _alignScreenData(pending.cells, { built: pending.rows, now: rows, cols: info.cols });
+    }
+    if (!pending) pending = _unitPending[key] = { cells: {}, newRows: [] };
+    Object.assign(pending, { rows, tableId, week: tw.week, year: tw.year, attempt: 0 });
+    Object.assign(pending.cells, changes);
+    pending.newRows = Array.from(new Set((pending.newRows || []).concat(newRows)));
+    _persistUnitPending();
+    // עותק מקומי מיידי - לקריאות מקומיות
+    try {
+      const local = JSON.parse(localStorage.getItem(key) || '{}') || {};
+      localStorage.setItem(key, JSON.stringify(Object.assign(local, changes)));
+    } catch (e) { if (typeof _handleStorageWriteFailure === 'function') _handleStorageWriteFailure(e); }
+  }
+  return _flushUnitKey(key);
+}
+
+function _scheduleUnitRetry(key) {
+  if (_unitRetryTimer[key]) return;
+  _unitRetryTimer[key] = setTimeout(() => { delete _unitRetryTimer[key]; _flushUnitKey(key); }, 3000);
+}
+
+async function _readServerValue(key) {
+  if (typeof DataService !== 'undefined' && DataService.readServer) return DataService.readServer(key);
+  try { const v = localStorage.getItem(key); return { ok: true, data: v ? JSON.parse(v) : null }; } catch (e) { return { ok: true, data: null }; }
+}
+
+/** שורת פריט חדשה שמישהו אחר כבר תפס בשרת - עוברת (עם כל התאים שלנו בה) לשורה הפנויה הבאה */
+function _relocateTakenRows(key, p, server) {
+  const N = _coDesc(p.tableId).baseN;
+  let move = null;
+  (p.newRows || []).slice().forEach(r => {
+    const owner = (server[UNIT_ROW_OWNERS] || {})[r];
+    if (owner && owner.t === _unitClientId()) return;   // השורה שלנו (למשל מחקנו את התיאור והקלדנו מחדש)
+    const labelKey = _modieinLabelKey(r, N);
+    const myLabel = String(p.cells[labelKey] || '').trim();
+    const taken = myLabel
+      ? !!String(server[labelKey] || '').trim() && server[labelKey] !== p.cells[labelKey]
+      : _modieinRowKeys(server, r, N).some(k => server[k] !== p.cells[k]);
+    if (!taken) return;
+    const to = _freeModieinRow(server, p.cells, N);
+    const cells = {};
+    Object.keys(p.cells).forEach(k => { cells[_modieinCellRow(k, N) === r ? _modieinMoveKey(k, r, to, N) : k] = p.cells[k]; });
+    p.cells = cells;
+    p.newRows = p.newRows.map(x => (x === r ? to : x));
+    _addRowRedirect(key, r, to);
+    move = { from: r, to, tableId: p.tableId, week: p.week, year: p.year };
+  });
+  return move;
+}
+
+/**
+ * שורות פריט חדשות שלנו שכבר נכתבו, ובינתיים מישהו אחר פתח את אותה שורה בלי לראות את שלנו (שניהם באותו רגע).
+ * נבדק לכל השורה ולא רק לכתיבה האחרונה - אחרת כמות שנכתבה אחרי התיאור הייתה נשארת תחת הפריט של האחר.
+ */
+function _overwrittenClaims(key, tableId, server, pendingCells) {
+  const claims = _unitClaims[key];
+  if (!claims || !_isModieinReq(tableId)) return [];
+  const N = _coDesc(tableId).baseN;
+  const me = _unitClientId();
+  const filled = (v) => String(v === undefined || v === null ? '' : v).trim() !== '';
+  return Object.keys(claims).map(Number).filter(r => {
+    if (claims[r].until < Date.now()) { delete claims[r]; return false; }
+    const owner = (server[UNIT_ROW_OWNERS] || {})[r];
+    if (!owner || owner.t === me || (owner.seen || []).includes(me)) return false;
+    const mine = Object.assign({}, claims[r].cells);
+    Object.keys(pendingCells || {}).forEach(k => { if (_modieinCellRow(k, N) === r) mine[k] = pendingCells[k]; });
+    return Object.keys(mine).some(k => filled(mine[k])) && (owner.k || []).some(k => filled(server[k]));
+  });
+}
+
+/** מעבירה את כל השורה שלנו (מה שכבר נכתב ומה שממתין) לשורה פנויה, ומנקה את השאריות שלנו משורת האחר */
+function _relocateOverwrittenRows(key, p, server) {
+  let move = null;
+  _overwrittenClaims(key, p.tableId, server, p.cells).forEach(r => {
+    const N = _coDesc(p.tableId).baseN;
+    const claim = _unitClaims[key][r];
+    delete _unitClaims[key][r];
+    const theirKeys = ((server[UNIT_ROW_OWNERS] || {})[r] || {}).k || [];
+    const mine = Object.assign({}, claim.cells);
+    Object.keys(p.cells).forEach(k => { if (_modieinCellRow(k, N) === r) { mine[k] = p.cells[k]; delete p.cells[k]; } });
+    const to = _freeModieinRow(server, p.cells, N);
+    Object.keys(mine).forEach(k => { p.cells[_modieinMoveKey(k, r, to, N)] = mine[k]; });
+    // מנקים משורת האחר רק שאריות שלנו - לעולם לא תא שהוא עצמו כתב (גם אם הערך זהה לשלנו)
+    Object.keys(claim.cells).forEach(k => {
+      if (!theirKeys.includes(k) && claim.cells[k] !== '' && String(server[k]) === String(claim.cells[k])) {
+        p.cells[k] = '';
+        p.noTrack = (p.noTrack || []).concat(k);
+      }
+    });
+    // מה שנכתב בשורה הישנה כבר לא שלנו
+    Object.keys(_unitRecent[key] || {}).forEach(k => { if (_modieinCellRow(k, N) === r) delete _unitRecent[key][k]; });
+    p.newRows = (p.newRows || []).filter(x => x !== r).concat(to);
+    _addRowRedirect(key, r, to);
+    move = { from: r, to, tableId: p.tableId, week: p.week, year: p.year };
+  });
+  return move;
+}
+
+/** רושמת לכל תא את הערך האחרון שכתבנו ואת הערכים שקדמו לו */
+function _recordRecentWrites(key, batch, previous, skip) {
+  const recent = _unitRecent[key] = _unitRecent[key] || {};
+  Object.keys(batch).forEach(k => {
+    if (skip.includes(k)) { delete recent[k]; return; }
+    const old = recent[k] && Date.now() - recent[k].at < UNIT_RECENT_MS ? recent[k] : null;
+    const older = (old ? old.older.concat(old.last) : []).concat(previous[k]).filter(v => v !== batch[k]);
+    recent[k] = { last: batch[k], older: older.slice(-60), at: Date.now() };
+  });
+}
+
+/**
+ * תאים שהשרת חזר בהם לגרסה ישנה: כתיבה איטית של מישהו אחר (שהתבססה על עותק ישן) דרסה את שלנו. זה יכול לקרות
+ * גם בתא שנכתב כמה כתיבות אחורה, ולא רק בכתיבה האחרונה.
+ */
+function _revertedCells(key, server) {
+  const text = (v) => (v === undefined || v === null ? '' : String(v));
+  const recent = _unitRecent[key] || {};
+  const lost = {};
+  Object.keys(recent).forEach(k => {
+    const h = recent[k];
+    if (Date.now() - h.at >= UNIT_RECENT_MS) { delete recent[k]; return; }
+    if (text(server[k]) !== text(h.last) && h.older.some(v => text(v) === text(server[k]))) lost[k] = h.last;
+  });
+  return lost;
+}
+
+/** רושמת מה נכתב בשורות הפריט החדשות */
+function _recordClaims(key, tableId, batch, created) {
+  if (!_isModieinReq(tableId)) return;
+  const N = _coDesc(tableId).baseN;
+  const claims = _unitClaims[key] = _unitClaims[key] || {};
+  created.forEach(r => { claims[r] = { cells: Object.assign({}, claims[r] && claims[r].cells), until: Date.now() + UNIT_CLAIM_MS }; });
+  Object.keys(batch).forEach(k => {
+    const r = _modieinCellRow(k, N);
+    if (claims[r]) claims[r].cells[k] = batch[k];
+  });
+}
+
+/** מה שמוקלד בשורה r על המסך שייך מעכשיו לשורה to (גם אם השורה זזה פעמיים לפני שהמסך נטען מחדש) */
+function _addRowRedirect(key, r, to) {
+  const map = (_unitRowRedirect[key] = _unitRowRedirect[key] || {});
+  Object.keys(map).forEach(x => { if (map[x] === r) map[x] = to; });
+  map[r] = to;
+}
+
+let _lastTypedAt = 0;
+document.addEventListener('input', () => { _lastTypedAt = Date.now(); }, true);
+
+/** טוענת מחדש את הטבלה אחרי הזזת שורה, ומעבירה את הסמן איתה */
+async function _showRelocatedRow(key, move) {
+  const table = document.getElementById(move.tableId);
+  if (!table) { delete _unitRowRedirect[key]; return; }
+  // לא טוענים מחדש באמצע הקלדה בשורה שזזה - תווים שמוקלדים בזמן הטעינה היו אובדים. מה שמוקלד בינתיים
+  // נשמר כבר בשורה החדשה, והמסך מתעדכן בהפסקה הראשונה בהקלדה
+  const typingInMovedRow = () => {
+    const a = document.activeElement;
+    const row = a && a.closest ? a.closest('tr') : null;
+    return !!row && table.contains(row) && row.sectionRowIndex === move.from && Date.now() - _lastTypedAt < 1500;
+  };
+  while (typingInMovedRow()) await new Promise(r => setTimeout(r, 200));
+  if (!_unitRowRedirect[key]) return;   // כבר נטען מחדש
+  if (move.week !== currentWeek || move.year !== currentYear) { delete _unitRowRedirect[key]; return; }
+  // אם בזמן ההמתנה השורה זזה שוב - עוברים ליעד האחרון
+  if (_unitRowRedirect[key][move.from] !== undefined) move = Object.assign({}, move, { to: _unitRowRedirect[key][move.from] });
+  const active = document.activeElement;
+  const tr = active && active.closest ? active.closest('tr') : null;
+  const wasInRow = !!tr && table.contains(tr) && tr.sectionRowIndex === move.from;
+  const selector = !wasInRow ? '' : (active.dataset.lbl !== undefined ? '[data-lbl]'
+    : active.dataset.xc !== undefined ? `[data-xc="${active.dataset.xc}"]` : `[data-d="${active.dataset.d}"]`);
+  if (wasInRow) active.blur();
+  await loadTableData(move.tableId, move.week, move.year);
+  delete _unitRowRedirect[key];
+  table.querySelectorAll('[data-lbl]').forEach(i => { i._ownLabel = false; });
+  if (isColumnMode()) _applyColumnLocks(table);
+  if (wasInRow) {
+    const target = table.tBodies[0].rows[move.to];
+    const el = target && target.querySelector('.cell-input' + selector);
+    if (el) { el.focus(); try { el.setSelectionRange(el.value.length, el.value.length); } catch (e) { /* ignore */ } }
+  }
+  _flashNavNotice('מישהו אחר הוסיף שורה באותו רגע - השורה שלך עברה לשורה הפנויה הבאה.');
+}
+
+function _flushUnitKey(key) {
+  const run = async () => {
+    const first = _unitPending[key];
+    if (!first || !Object.keys(first.cells).length) return true;
+    const ds = typeof DataService !== 'undefined' ? DataService : null;
+    // כתיבה של הקובץ כולו (העתקת שבוע וכו') עוד בדרך/בתור - מחכים לה, אחרת היא הייתה דורסת את המיזוג
+    if (ds && ds.hasPendingWrite && ds.hasPendingWrite(key)) { _scheduleUnitRetry(key); return false; }
+    _unitFlushBusy++;
+    let move = null;
+    try {
+      const read = await _readServerValue(key);
+      if (!read.ok) { _scheduleUnitRetry(key); return false; }
+      let latest = read.data && typeof read.data === 'object' ? read.data : {};
+      let p = _unitPending[key];
+      if (!p || !Object.keys(p.cells).length) return true;
+      // הנתונים בשרת מסודרים אחרת מהמסך (אמצעי נוסף/נמחק ממחשב אחר, או שבוע שהועתק): רשימת האמצעים של השבוע בשרת
+      // היא שקובעת, וגם הנתונים וגם התאים שלנו ממופים אליה לפי שמות
+      const info = _isUnitRowTable(p.tableId) ? _rowTableInfo(p.tableId) : null;
+      if (info && p.rows && Array.isArray(latest[ROWS_META]) && JSON.stringify(latest[ROWS_META]) !== JSON.stringify(p.rows)) {
+        const list = await _readServerValue(getRowsStorageKey(info.cat, p.week, p.year));
+        if (!list.ok) { _scheduleUnitRetry(key); return false; }
+        p = _unitPending[key];
+        if (!p || !Object.keys(p.cells).length) return true;
+        const layout = Array.isArray(list.data) ? list.data : latest[ROWS_META];
+        latest = _alignDataToList(latest, layout, info.cols);
+        if (JSON.stringify(layout) !== JSON.stringify(p.rows)) {
+          p.cells = _alignScreenData(p.cells, { built: p.rows, now: layout, cols: info.cols });
+          p.rows = layout.slice();
+          if (!Object.keys(p.cells).length) { _persistUnitPending(); return true; }
+        }
+      }
+      if (_isModieinReq(p.tableId)) {
+        const overwritten = _relocateOverwrittenRows(key, p, latest);
+        move = _relocateTakenRows(key, p, latest) || overwritten;
+      }
+      const batch = Object.assign({}, p.cells);
+      const N = _isModieinReq(p.tableId) ? _coDesc(p.tableId).baseN : 0;
+      const created = N ? (p.newRows || []).filter(r => Object.keys(batch).some(k => _modieinCellRow(k, N) === r)) : [];
+      const previous = {};
+      Object.keys(batch).forEach(k => { previous[k] = latest[k]; });
+      const merged = Object.assign({}, latest, batch);
+      if (info && p.rows) merged[ROWS_META] = p.rows.slice();
+      if (N) _stampRowOwners(key, merged, latest, batch, created, N);
+      const attempt = p.attempt || 0;
+      let ok = true;
+      if (ds && ds.writeServer) ok = await ds.writeServer(key, merged);
+      else localStorage.setItem(key, JSON.stringify(merged));
+      if (!ok) { _scheduleUnitRetry(key); return false; }
+      // מוציאים מהממתינים רק תאים שלא השתנו שוב בזמן הכתיבה
+      const cur = _unitPending[key];
+      if (cur) {
+        Object.keys(batch).forEach(k => { if (cur.cells[k] === batch[k]) delete cur.cells[k]; });
+        cur.newRows = (cur.newRows || []).filter(r => !created.includes(r));
+      }
+      _persistUnitPending();
+      created.forEach(r => _rememberOwnRow(key, r));
+      _recordClaims(key, p.tableId, batch, created);
+      _recordRecentWrites(key, batch, previous, p.noTrack || []);
+      if (cur) delete cur.noTrack;
+      _unitWriteSeq[key] = (_unitWriteSeq[key] || 0) + 1;
+      _verifyUnitWrite(key, { seq: _unitWriteSeq[key], attempt, batch, previous, merged, created, rows: p.rows, tableId: p.tableId, week: p.week, year: p.year });
+      return true;
+    } finally {
+      _unitFlushBusy--;
+      if (move) setTimeout(() => _showRelocatedRow(key, move), 0);
+    }
+  };
+  const next = (_unitFlushChain[key] || Promise.resolve()).then(run, run);
+  _unitFlushChain[key] = next.catch(e => { console.warn('unit table save failed', key, e); _scheduleUnitRetry(key); });
+  return _unitFlushChain[key];
+}
+
+/** בודקת פעמיים (מיד, ושוב אחרי כמה שניות - לכתיבה מקבילה איטית) שהכתיבה לא נדרסה */
+function _verifyUnitWrite(key, w) {
+  if (typeof DataService === 'undefined' || !DataService._isRemote || !DataService._isRemote() || w.attempt >= 3) return;
+  [1500 + Math.floor(Math.random() * 1500), 12000].forEach(delay => setTimeout(() => _checkUnitWrite(key, w), delay));
+}
+
+async function _checkUnitWrite(key, w) {
+  if (_unitWriteSeq[key] !== w.seq) return;   // כתבנו שוב מאז - הכתיבה החדשה נבדקת בעצמה
+  if (DataService.hasPendingWrite(key) || (_unitPending[key] && Object.keys(_unitPending[key].cells).length)) return;
+  const read = await DataService.readServer(key);
+  if (!read.ok || _unitWriteSeq[key] !== w.seq) return;
+  const server = read.data || {};
+  const text = (v) => (v === undefined || v === null ? '' : String(v));
+  const resend = (cells, rows) => {
+    const pending = _unitPending[key] || (_unitPending[key] = { cells: {}, newRows: [] });
+    Object.assign(pending, { rows, tableId: w.tableId, week: w.week, year: w.year, attempt: w.attempt + 1 });
+    Object.assign(pending.cells, cells);
+    _persistUnitPending();
+    _flushUnitKey(key);
+  };
+  let batch = w.batch, previous = w.previous, rows = w.rows;
+  const info = _isUnitRowTable(w.tableId) ? _rowTableInfo(w.tableId) : null;
+  if (info && rows) {
+    const list = await DataService.readServer(getRowsStorageKey(info.cat, w.week, w.year));
+    if (!list.ok || _unitWriteSeq[key] !== w.seq) return;
+    const dataLayout = Array.isArray(server[ROWS_META]) ? server[ROWS_META] : rows;
+    if (JSON.stringify(dataLayout) !== JSON.stringify(rows)) {
+      delete _unitRecent[key];
+      // המנהל הוסיף/מחק אמצעי בזמן השמירה ושכתב את הנתונים (בלי השינוי שלנו, או עם חלקו) - מחילים את התאים שלנו בסדר החדש
+      const layout = Array.isArray(list.data) ? list.data : dataLayout;
+      const mine = _alignScreenData(w.batch, { built: rows, now: layout, cols: info.cols });
+      const there = _alignDataToList(server, layout, info.cols);
+      const missing = {};
+      Object.keys(mine).forEach(k => { if (text(there[k]) !== text(mine[k])) missing[k] = mine[k]; });
+      if (Object.keys(missing).length) resend(missing, layout.slice());
+      return;
+    }
+    if (Array.isArray(list.data) && JSON.stringify(list.data) !== JSON.stringify(rows) && _stableStringify(server) === _stableStringify(w.merged)) {
+      // הכתיבה שלנו (בסדר הישן) נחתה אחרי שהמנהל כבר שכתב את השבוע - מסדרים אותה לפי הרשימה החדשה, כמו שהמנהל עשה
+      delete _unitRecent[key];
+      const stale = { built: rows, now: list.data, cols: info.cols };
+      const fixed = _alignDataToList(w.merged, list.data, info.cols);
+      if (await DataService.writeServer(key, fixed)) {
+        _unitWriteSeq[key]++;
+        _verifyUnitWrite(key, Object.assign({}, w, { seq: _unitWriteSeq[key], attempt: w.attempt + 1, merged: fixed, rows: list.data.slice(),
+          batch: _alignScreenData(w.batch, stale), previous: _alignScreenData(w.previous, stale) }));
+      }
+      return;
+    }
+  }
+  const lost = {};
+  // מודיעין: שורת פריט חדשה שלנו שתיאור של מישהו אחר דרס - עוברת כולה לשורה פנויה
+  const overwritten = _overwrittenClaims(key, w.tableId, server, null);
+  const N = _isModieinReq(w.tableId) ? _coDesc(w.tableId).baseN : 0;
+  const reverted = _revertedCells(key, server);
+  Object.keys(reverted).forEach(k => {
+    if (!(N && overwritten.includes(_modieinCellRow(k, N)))) lost[k] = reverted[k];
+  });
+  if (!overwritten.length) {
+    if (Object.keys(lost).length) resend(lost, rows);
+    return;
+  }
+  const pending = _unitPending[key] || (_unitPending[key] = { cells: {}, newRows: [] });
+  Object.assign(pending, { rows, tableId: w.tableId, week: w.week, year: w.year, attempt: w.attempt + 1 });
+  Object.assign(pending.cells, lost);
+  const move = _relocateOverwrittenRows(key, pending, server);
+  _persistUnitPending();
+  _flushUnitKey(key).then(() => { if (move) _showRelocatedRow(key, move); });
+}
+
+/** תאים שעוד לא אושרו בשרת */
+function _pendingUnitCells(key) {
+  const p = _unitPending[key];
+  return p && Object.keys(p.cells).length ? p.cells : null;
 }
 
 /**
@@ -855,25 +1588,29 @@ async function fetchTableData(key) {
 // (אפיון QA: "טבלת המודיעין מרצדת... כשנשמר בשרפוינט"). קריאה שמגיעה בזמן שכבר יש קריאה
 // פעילה לאותה טבלה לא מתבצעת במקביל - היא רק שומרת את הפרמטרים העדכניים ביותר, וכשהקריאה
 // הפעילה מסתיימת היא מריצה הרצה נוספת (ולא יותר מאחת) עם הפרמטרים האלה.
-const _loadTableDataInFlight = {};
-const _loadTableDataRerunArgs = {};
+// קריאה שמגיעה בזמן שטעינה רצה מחכה (await) עד שמסתיימת גם הטעינה שכוללת את הבקשה שלה - אחרת מי שמחכה
+// לרענון (למשל אחרי הוספת/מחיקת אמצעי) היה ממשיך לפני שהטבלה באמת נטענה מחדש.
+const _loadTableDataPromise = {};
+const _loadTableDataNext = {};
+// מונה שינויים במבנה השורות (הוספה/מחיקה/הזזה): טעינה שהתחילה לפני שינוי מתחילה מחדש
+let _rowStructureEpoch = 0;
 
-async function loadTableData(tableId, week, year) {
-  if (_loadTableDataInFlight[tableId]) {
-    _loadTableDataRerunArgs[tableId] = { week, year };
-    return;
+function loadTableData(tableId, week, year) {
+  _loadTableDataNext[tableId] = { week, year };
+  if (!_loadTableDataPromise[tableId]) {
+    _loadTableDataPromise[tableId] = (async () => {
+      try {
+        while (_loadTableDataNext[tableId]) {
+          const args = _loadTableDataNext[tableId];
+          delete _loadTableDataNext[tableId];
+          await _loadTableDataImpl(tableId, args.week, args.year);
+        }
+      } finally {
+        delete _loadTableDataPromise[tableId];
+      }
+    })();
   }
-  _loadTableDataInFlight[tableId] = true;
-  try {
-    await _loadTableDataImpl(tableId, week, year);
-  } finally {
-    _loadTableDataInFlight[tableId] = false;
-    const rerun = _loadTableDataRerunArgs[tableId];
-    if (rerun) {
-      delete _loadTableDataRerunArgs[tableId];
-      loadTableData(tableId, rerun.week, rerun.year);
-    }
-  }
+  return _loadTableDataPromise[tableId];
 }
 
 async function _loadTableDataImpl(tableId, week, year) {
@@ -885,12 +1622,6 @@ async function _loadTableDataImpl(tableId, week, year) {
     // טבלה שמוצגת כרגע לשבוע אחר ממה שעומדים לטעון לתוכה - עד שהמילוי יסתיים היא לא "מוכנה"
     // לשמירה (ראו saveCurrentWeek), כדי שתוכן השבוע הקודם לא ייכתב בטעות על השבוע החדש.
     if (table._coShown !== week + '_' + year) table._coReady = false;
-  }
-
-  if (KESHER_TABLE_LIST.some(t => t.id === tableId) || OPTIC_TABLE_LIST.some(t => t.id === tableId)) {
-    renderDynamicTableStructure(tableId, week, year);
-  } else if (coDesc && coDesc.kind === 'modiein') {
-    _coEnsureModieinStructure(table, coDesc, week, year);
   }
 
   const dynamicTables = [
@@ -906,7 +1637,10 @@ async function _loadTableDataImpl(tableId, week, year) {
   const isMasterCombined = MASTER_COMBINED_TABLES.includes(tableId);
   const canViewDraft = !isMasterCombined || typeof AUTH === 'undefined' || AUTH.canEditPage();
   const effectiveKey = canViewDraft ? key : (key + '_published');
-  const data = await fetchTableData(effectiveKey);
+  const epoch0 = _rowStructureEpoch;
+  const writeGen = () => (typeof DataService !== 'undefined' && DataService._writeGen && DataService._writeGen[effectiveKey]) || 0;
+  const gen0 = writeGen();
+  let data = await fetchTableData(effectiveKey);
 
   // אם המשתמש כבר עבר לשבוע/שנה אחרים בזמן שהבקשה הזו הייתה באוויר (תשובה איטית מרשת
   // אמיתית, או מחזור רענון אוטומטי ישן שהתעכב) - זורקים את התוצאה הזו ולא נוגעים ב-DOM בכלל.
@@ -915,6 +1649,65 @@ async function _loadTableDataImpl(tableId, week, year) {
   // לשבוע אחר" בזמן מעבר בין שבועות, אומת ישירות עם מעקב רציף אחרי ה-DOM תחת השהיית רשת
   // מלאכותית - אפיון QA).
   if (week !== currentWeek || year !== currentYear) return;
+
+  // קריאה שנכשלה (שגיאה/זמן קצוב/אין הרשאה) איננה "אין נתונים": לא בונים טבלה ריקה ולא שומרים ממנה
+  if (_readFailedStrict(effectiveKey)) {
+    _tableLoadFailed[key] = true;
+    if (coDesc) table._coReady = false;
+    // עריכה בטבלה שלא נטענה לא נשמרת (שמירה ממנה הייתה דורסת את הטבלה האמיתית) - לכן השדות נעולים עד שהקריאה מצליחה
+    table.querySelectorAll('input, textarea').forEach(el => { if (!el.readOnly) { el.readOnly = true; el.dataset.failLock = '1'; } });
+    if (Date.now() - _tableLoadFailNoticeAt > 15000 && typeof _flashNavNotice === 'function') {
+      _tableLoadFailNoticeAt = Date.now();
+      _flashNavNotice('לא ניתן לטעון חלק מהנתונים מהשרת כרגע. הנתונים לא נמחקו, והטעינה תנוסה שוב. עד אז אי אפשר לערוך את הטבלה.');
+    }
+    return;
+  }
+  delete _tableLoadFailed[key];
+  table.querySelectorAll('[data-fail-lock]').forEach(el => { el.readOnly = false; delete el.dataset.failLock; });
+
+  // Check for manager published data to highlight changes in orange
+  let managerPublishedData = {};
+  if (data && MANAGER_TRACKED_TABLES.includes(tableId)) {
+    const managerPublishedKey = getStorageKey(tableId, week, year) + '_published';
+    managerPublishedData = (typeof fetchTableData === 'function')
+      ? (await fetchTableData(managerPublishedKey) || {})
+      : JSON.parse(localStorage.getItem(managerPublishedKey) || '{}');
+  }
+
+  // סימוני "ממתין לייבוא" רלוונטיים רק למי שבכלל רואה את הטיוטה (מנהל/עורך) - צופה
+  // שמוגבל לגרסה המופצת רואה ערכים שכבר זהים לפרסום מטבעם, ואין טעם/משמעות לסמן אותם.
+  const pendingIndexes = (data && isMasterCombined && canViewDraft)
+    ? await loadPendingImportIndexes(tableId, week, year)
+    : [];
+  const pendingSet = new Set(pendingIndexes);
+
+  if (week !== currentWeek || year !== currentYear) return;
+  // בזמן הקריאות מבנה השורות השתנה, או שנשמר ערך חדש לטבלה הזו: הנתונים שנקראו כבר ישנים - קוראים שוב
+  if (epoch0 !== _rowStructureEpoch || writeGen() !== gen0) {
+    if (!_loadTableDataNext[tableId]) _loadTableDataNext[tableId] = { week, year };
+    return;
+  }
+
+  // קובץ של גדוד שמסודר לפי רשימת אמצעים אחרת מזו שמוצגת - מוצג לפי שמות האמצעים
+  const rowInfo = _isUnitRowTable(tableId) ? _rowTableInfo(tableId) : null;
+  const shownList = rowInfo ? getRowsForWeek(rowInfo.cat, week, year) : null;
+  if (rowInfo) data = _alignDataToList(data, shownList, rowInfo.cols);
+
+  // תאים שהמשתמש שינה ועוד לא נכתבו לשרת - לא נדרסים בטעינה
+  let unsaved = _isUnitDataTableId(tableId) ? _pendingUnitCells(effectiveKey) : null;
+  const pendingRows = unsaved && _unitPending[effectiveKey] && _unitPending[effectiveKey].rows;
+  if (unsaved && rowInfo && pendingRows && JSON.stringify(pendingRows) !== JSON.stringify(shownList)) {
+    unsaved = _alignScreenData(unsaved, { built: pendingRows, now: shownList, cols: rowInfo.cols });
+  }
+  if (unsaved) data = Object.assign({}, data || {}, unsaved);
+
+  // מכאן הכול סינכרוני: מבנה הטבלה (שמות וסדר השורות, עמודות) והמילוי נעשים באותו רגע, כך שלעולם לא נוצר
+  // מצב של מבנה ישן עם נתונים חדשים (או להפך) - זה מה שגרם לערכים להופיע בשורה הלא נכונה
+  if (KESHER_TABLE_LIST.some(t => t.id === tableId) || OPTIC_TABLE_LIST.some(t => t.id === tableId)) {
+    renderDynamicTableStructure(tableId, week, year);
+  } else if (coDesc && coDesc.kind === 'modiein') {
+    _coEnsureModieinStructure(table, coDesc, week, year);
+  }
 
   // מתאימים את מספר השורות (טבלאות דינמיות) *רק אם צריך בפועל* - בעבר הקוד תמיד כיווץ
   // ל-2 שורות ואז בנה מחדש, בכל מחזור רענון אוטומטי (כל כמה שניות) - גם כשמספר השורות בפועל
@@ -939,26 +1732,11 @@ async function _loadTableDataImpl(tableId, week, year) {
     ? _coKeyedInputs(table, coDesc)
     : Array.from(table.querySelectorAll('.cell-input')).map((input, idx) => ({ input, key: idx }));
 
-  // Check for manager published data to highlight changes in orange
-  let managerPublishedData = {};
-  if (data && MANAGER_TRACKED_TABLES.includes(tableId)) {
-    const managerPublishedKey = getStorageKey(tableId, week, year) + '_published';
-    managerPublishedData = (typeof fetchTableData === 'function')
-      ? (await fetchTableData(managerPublishedKey) || {})
-      : JSON.parse(localStorage.getItem(managerPublishedKey) || '{}');
-  }
-
-  // סימוני "ממתין לייבוא" רלוונטיים רק למי שבכלל רואה את הטיוטה (מנהל/עורך) - צופה
-  // שמוגבל לגרסה המופצת רואה ערכים שכבר זהים לפרסום מטבעם, ואין טעם/משמעות לסמן אותם.
-  const pendingIndexes = (data && isMasterCombined && canViewDraft)
-    ? await loadPendingImportIndexes(tableId, week, year)
-    : [];
-  const pendingSet = new Set(pendingIndexes);
-
   // ממלאים כל תא ישירות לערך הסופי שלו (מהנתון השמור אם קיים, אחרת ריק) - במעבר אחד על
   // פני כל התאים, בלי שלב-ביניים שמרוקן את כולם קודם ורק אחר כך ממלא מחדש. הריקון-ואז-מילוי
   // הישן יצר חלון זמן אמיתי (בזמן ה-await לשרת) שבו כל התאים נראים ריקים - בדיוק זה גרם
   // לנתונים "להיעלם לרגע" בכל מחזור רענון אוטומטי (כל כמה שניות, אפיון QA).
+  const valuesBeforeLoad = new Map(keyedInputs.map(({ input }) => [input, input.value]));
   keyedInputs.forEach(({ input, key: idx }) => {
     const hasVal = !!(data && data[idx] !== undefined);
     input.value = hasVal ? data[idx] : '';
@@ -1000,6 +1778,15 @@ async function _loadTableDataImpl(tableId, week, year) {
   }
 
   if (isUnitReqTable(tableId)) recalcUnitReqTotals(table);
+
+  _syncUndoWithLoad(valuesBeforeLoad);
+
+  // צילום של מה שמולא - לפיו נשמרים אחר כך רק התאים שהמשתמש שינה (ראו _collectUnitChanges)
+  if (_isUnitDataTableId(tableId)) {
+    if (!table._snap || table._snap.id !== week + '_' + year) table.querySelectorAll('[data-lbl]').forEach(i => { i._ownLabel = false; });
+    table._snap = { id: week + '_' + year, values: readTableData(tableId) };
+  }
+  if (isColumnMode()) _applyColumnLocks(table);
 
   if (coDesc) {
     table._coShown = week + '_' + year;
@@ -1067,8 +1854,66 @@ function clearViewedCategory() {
  * @param {number} year - השנה
  * @param {number} week - מספר השבוע
  */
+// פעולות ארוכות שקוראות/כותבות לפי "השבוע המוצג" (הפצה, ייבוא מגדודים): בזמנן אין מעבר שבוע - מעבר באמצע היה
+// גורם לחלק מהקריאות/הכתיבות להתייחס לשבוע הקודם ולחלק לחדש (נתונים של שבוע אחד נשמרים תחת שבוע אחר).
+let _weekNavLocks = 0;
+function _lockWeekNav() {
+  _weekNavLocks++;
+  let released = false;
+  return function release() { if (!released) { released = true; _weekNavLocks--; } };
+}
+// עדכון שורות לשבועות הבאים רץ ברקע (ראו _remapRowStructureForwardImpl): שבועות מאוחרים מנקודת ההתחלה עדיין לא
+// ממופים - אסור לפתוח/לערוך אותם עד שהעדכון נגמר (אחרת הטבלה מוצגת מוסטת וכל שמירה כותבת את ההזזה בטעות).
+let _rowRemapFromOrd = null;
+function _weekNavBlockedFor(year, week) {
+  if (_weekNavLocks > 0) return 'פעולה ארוכה (הפצה/ייבוא) עדיין רצה - אפשר לעבור שבוע מיד כשתסתיים.';
+  if (_rowRemapBusy && _rowRemapFromOrd !== null && year * 100 + week > _rowRemapFromOrd) {
+    return 'עדיין מתעדכנות השורות בשבועות הבאים - אפשר לעבור אליהם מיד כשהעדכון יסתיים.';
+  }
+  return '';
+}
+function _flashNavNotice(text) {
+  let t = document.getElementById('nav-lock-toast');
+  if (!t) {
+    t = document.createElement('div');
+    t.id = 'nav-lock-toast';
+    t.className = 'row-remap-toast';
+    t.style.bottom = '64px';
+    document.body.appendChild(t);
+  }
+  t.textContent = text;
+  clearTimeout(t._tm);
+  t._tm = setTimeout(() => { if (t.parentNode) t.remove(); }, 2500);
+}
+
+/* מעבר שבוע הוא פעולה אחת בכל רגע: בזמן שמעבר רץ (השבוע כבר התחלף אבל המסך עוד של השבוע הקודם) מעבר נוסף ממתין ורץ
+   אחריו. אחרת שמירה/מעבר באמצע שמרו את תוכן השבוע הקודם תחת מפתח השבוע החדש */
+let _loadWeekBusy = false;
+let _loadWeekPending = null;
 async function loadWeek(year, week) {
+  if (_loadWeekBusy) { _loadWeekPending = { year, week }; return; }
+  _loadWeekBusy = true;
+  try { await _loadWeekImpl(year, week); } finally { _loadWeekBusy = false; }
+  if (_loadWeekPending) {
+    const next = _loadWeekPending;
+    _loadWeekPending = null;
+    await loadWeek(next.year, next.week);
+  }
+}
+
+async function _loadWeekImpl(year, week) {
+  const blockedMsg = _weekNavBlockedFor(year, week);
+  if (blockedMsg) { _flashNavNotice(blockedMsg); return; }
   await saveCurrentWeek();
+  // פעולה נעולה (הפצה/ייבוא/העתקה) יכלה להתחיל בזמן שמירת השבוע הקודם
+  const blockedAfterSave = _weekNavBlockedFor(year, week);
+  if (blockedAfterSave) { _flashNavNotice(blockedAfterSave); return; }
+  // בקשות חדר"ג/שק"ם שלא נשמרו בשבוע שעוזבים נכתבות לטיוטה של אותו שבוע, ורק אז עוברים - ושום בלוק שלו לא נשאר בזיכרון
+  if (typeof _persistUnitStagedDraft === 'function') { try { _persistUnitStagedDraft('hadrag'); _persistUnitStagedDraft('shekem'); } catch (e) { /* ignore */ } }
+  if (typeof hadragStagedBlocks !== 'undefined') {
+    hadragStagedBlocks = []; shekemStagedBlocks = []; unitCancelled = { hadrag: [], shekem: [] };
+    _gridStateFor.hadrag = null; _gridStateFor.shekem = null;
+  }
   currentWeek = week;
   currentYear = year;
   saveViewedWeek(week, year);
@@ -1161,6 +2006,68 @@ async function _searchWeeklyTopic(tableId, dataCols, term, year) {
  * optictable), לא עמודי יחידה. פועלת אחרי טעינת הדף (המפתח toolbarRow מזוהה לפי .add-row-btn
  * הקיים כבר ב-HTML הסטטי של העמוד, בלי צורך לשכפל הזרקה נפרדת לכל קובץ).
  */
+/**
+ * Tab בתוך תא "נושא שבוע" (השורה הראשונה בטבלאות קשר/אופטיקה, כולל טבלאות הגדודים) מסמן את כל הטקסט
+ * שבתא ולא עובר לתא הבא (Shift+Tab ושאר המקשים נשארים כרגיל).
+ */
+document.addEventListener('keydown', function (e) {
+  if (e.key !== 'Tab' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
+  const ta = e.target;
+  if (!ta || !ta.classList || !ta.classList.contains('topic-textarea')) return;
+  const tr = ta.closest('tr');
+  if (!tr || !tr.classList.contains('topic-row') || !ta.closest('table.keshertable, table.optictable')) return;
+  e.preventDefault();
+  ta.select();
+}, true);
+
+/**
+ * כפתור "ערוך" בטבלאות קשר/אופטיקה: רק אחרי הלחיצה עליו מוצגים כפתורי מחיקת שורה, הזזת שורה
+ * (ידית גרירה) והזזת פלוגה (חיצים בכותרת; למנהל בלבד). הכפתורים מוסתרים ב-CSS לפי המחלקה
+ * master-edit-mode שעל ה-body.
+ */
+function _initMasterEditUI() {
+  const page = (window.location.pathname.split('/').pop() || '').toLowerCase();
+  if (page !== 'kesher.html' && page !== 'optic.html') return;
+  if (document.getElementById('master-edit-btn')) return;
+  // רק מנהל או משתמש "צפייה ועריכה" (לא צפייה בלבד, לא פלוגתי)
+  if (typeof AUTH === 'undefined' || !(AUTH.isAdmin() || AUTH.role() === 'editor')) return;
+  const addBtn = document.querySelector('.add-row-btn');
+  if (!addBtn || !addBtn.parentElement) return;
+
+  const grp = document.createElement('div');
+  // שני הכפתורים באותו גובה; כפתור העריכה קצר יותר
+  grp.style.cssText = 'display:flex; align-items:stretch; gap:8px; align-self:flex-start;';
+  addBtn.style.alignSelf = 'stretch';
+  addBtn.style.justifyContent = 'center';
+  addBtn.parentElement.insertBefore(grp, addBtn);
+  grp.appendChild(addBtn);
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.id = 'master-edit-btn';
+  btn.className = 'master-edit-btn';
+  const paint = () => {
+    const on = document.body.classList.contains('master-edit-mode');
+    btn.textContent = on ? 'סיום עריכה' : 'ערוך';
+    btn.classList.toggle('active', on);
+    btn.title = on ? 'סגור את מצב העריכה' : 'הצג כפתורי מחיקה והזזה של שורות' + (_coIsAdmin() ? ' ופלוגות' : '');
+  };
+  btn.addEventListener('click', () => { document.body.classList.toggle('master-edit-mode'); paint(); });
+  grp.appendChild(btn);
+  paint();
+
+  // "ייבא הכל": ייבוא הנתונים המאושרים מכל הגדודים בלחיצה אחת
+  const targetId = page === 'kesher.html' ? 'keshertable' : 'optictable';
+  const impAll = document.createElement('button');
+  impAll.type = 'button';
+  impAll.className = 'master-import-all-btn';
+  impAll.dataset.target = targetId;
+  impAll.textContent = 'ייבא הכל';
+  impAll.title = 'ייבא מכל הגדודים את מה שהם שינו מאז הייבוא הקודם. Shift + לחיצה: ייבוא מלא (דורס הכל)';
+  impAll.addEventListener('click', () => importAllFromBattalions(targetId));
+  grp.appendChild(impAll);
+}
+
 function _initTopicSearchUI() {
   const page = (window.location.pathname.split('/').pop() || '').toLowerCase();
   const isKesher = page === 'kesher.html';
@@ -1298,11 +2205,14 @@ async function updateUIForWeek() {
   // שקוראים ל-renderNavbars מחדש, ראו ההערה המפורטת ב-_injectDateAndClassificationBanner.
   if (typeof _injectDateAndClassificationBanner === 'function') _injectDateAndClassificationBanner();
   if (typeof _initTopicSearchUI === 'function') _initTopicSearchUI();
+  if (typeof _initMasterEditUI === 'function') _initMasterEditUI();
   if (typeof _initZoomSyncHandler === 'function') _initZoomSyncHandler();
 
   // ספר הפלוגות (פלוגות שנוספו/הוסרו) חייב להיות טרי לפני שהטבלאות נבנות - מבנה העמודות
   // נגזר ממנו. נקרא מהשרת (אם מוגדר) אל המטמון המקומי שממנו getCompanyLayout קוראת.
   await refreshCompanyRoster();
+  // רשימת האמצעים של השבוע הנצפה - גם היא מהשרת לפני בניית הטבלאות (מכשיר שלא טען את השבוע קודם)
+  if (typeof refreshRowListsCache === 'function') { try { await refreshRowListsCache(); } catch (e) {} }
 
   const tables = getActiveTables();
   for (const tableId of tables) {
@@ -1316,6 +2226,19 @@ async function updateUIForWeek() {
   recalcAll('optictable', tableConfigs.optictable);
   checkRequirementChanges('keshertable');
   checkRequirementChanges('optictable');
+  // מרעננים מהשרת את הנתונים המפורסמים של הגדודים + האישורים של טבלאות המודיעין לפני הבדיקה (מכשיר
+  // שעוד לא טען אותם), ואז צובעים את התאים ששונו
+  if (Object.keys(MODIEIN_SOURCE_OF).some(id => document.getElementById(id))) {
+    try {
+      const mk = [];
+      Object.entries(MODIEIN_SOURCE_OF).forEach(([tid, src]) => {
+        if (!document.getElementById(tid)) return;
+        mk.push(getAckStorageKey(tid, currentWeek, currentYear), getStorageKey(src, currentWeek, currentYear) + '_published');
+      });
+      await Promise.all(mk.map(k => fetchTableData(k)));
+    } catch (e) { /* ממשיכים עם המטמון המקומי */ }
+  }
+  checkModieinRequirementChanges();
 
   renderPageNumbers();
 
@@ -1380,11 +2303,23 @@ async function updatePublishIndicator() {
 let _publishIndicatorDebounceTimer = null;
 function initPublishIndicatorObserver() {
   if (_publishIndicatorObserver) return;
-  _publishIndicatorObserver = new MutationObserver(() => {
+  // שינויי class "קוסמטיים" (הדגשת שורה/עמודה בפוקוס, בחירת טווח, גרירה, מצב עריכה, סימוני סנכרון וכו') לא משפיעים על
+  // מצב ההפצה - התעלמות מהם מונעת סבב בדיקות רשת (עשרות קריאות) בכל מעבר בין תאים.
+  const IGNORE = /^(hl-col|hl-row|range-selected|selected-cell|row-dragging|row-drop-target|resize-preview-cell|req-preview-cell|blink|master-edit-mode|readonly-mode|hadrag-grid-readonly|show|collapsed|active|active-week|real-current-week|sync-[a-z]+|has-pending|all-published|invalid-number-input|negative-value|column-mode|col-permitted|co-.*)$/;
+  const toSet = (s) => new Set(String(s || '').split(/\s+/).filter(Boolean));
+  _publishIndicatorObserver = new MutationObserver((muts) => {
+    const relevant = muts.some(m => {
+      const before = toSet(m.oldValue);
+      const after = toSet(m.target && m.target.getAttribute ? m.target.getAttribute('class') : '');
+      for (const c of before) if (!after.has(c) && !IGNORE.test(c)) return true;
+      for (const c of after) if (!before.has(c) && !IGNORE.test(c)) return true;
+      return false;
+    });
+    if (!relevant) return;
     clearTimeout(_publishIndicatorDebounceTimer);
     _publishIndicatorDebounceTimer = setTimeout(() => updatePublishIndicator(), 300);
   });
-  _publishIndicatorObserver.observe(document.body, { attributes: true, attributeFilter: ['class'], subtree: true });
+  _publishIndicatorObserver.observe(document.body, { attributes: true, attributeFilter: ['class'], attributeOldValue: true, subtree: true });
 }
 
 /* ================================
@@ -1409,16 +2344,29 @@ function _normalizeCellDataForCompare(obj) {
   const out = {};
   if (!obj) return out;
   Object.keys(obj).forEach(k => {
-    if (!_isEffectivelyEmptyCell(obj[k])) out[k] = obj[k];
+    if (k.slice(0, 2) !== '__' && !_isEffectivelyEmptyCell(obj[k])) out[k] = obj[k];
+  });
+  return out;
+}
+
+// עמודות סה"כ של מפח"ט (אינדקסי נתונים 41-43 בטבלת הקשר של המנהל) הוסרו, אבל טיוטות/פרסומים ישנים עדיין מכילים בהן ערכים.
+// השמירה הבאה של שבוע כזה מוחקת אותם רק מהטיוטה - והשוואה גולמית הייתה מזהה "שינוי שלא הופץ" בשבועות שלא נגעו בהם.
+function _dropLegacyMasterCols(key, obj) {
+  if (!obj || !/^keshertable_week/.test(key)) return obj;
+  const out = {};
+  Object.keys(obj).forEach(k => {
+    const n = Number(k);
+    if (Number.isInteger(n) && n >= 0 && n % 48 >= 41 && n % 48 <= 43) return;
+    out[k] = obj[k];
   });
   return out;
 }
 
 async function _hasUnpublishedDraft(key) {
-  const draft = await fetchTableData(key);
+  const draft = _dropLegacyMasterCols(key, await fetchTableData(key));
   const normalizedDraft = _normalizeCellDataForCompare(draft);
   if (Object.keys(normalizedDraft).length === 0) return false;
-  const published = await fetchTableData(key + '_published');
+  const published = _dropLegacyMasterCols(key, await fetchTableData(key + '_published'));
   const normalizedPublished = _normalizeCellDataForCompare(published);
   // השוואה יציבה (ללא תלות בסדר המפתחות): מפתחות של פלוגות שנוספו (x12_3) הם טקסטואליים, וסדר
   // ההוספה שלהם לאובייקט יכול להשתנות בין טיוטה לפרסום (שמירה מה-DOM מול מיפוי שורות מחדש).
@@ -1472,14 +2420,23 @@ async function hasAnySystemPendingChanges(week, year) {
   })());
 
   // בקשות חדר"ג/שק"ם שיחידה פרסמה וטרם אושרו על ידי המנהל
-  checks.push(
-    fetchTableData(getHadragRequestsKey(week, year) + '_published')
-      .then(list => (list || []).some(r => r.status !== 'approved'))
-  );
-  checks.push(
-    fetchTableData(getShekemRequestsKey(week, year) + '_published')
-      .then(list => (list || []).some(r => r.status !== 'approved'))
-  );
+  // בקשה שכבר טופלה ע"י המיקום האוטומטי אך לא שובצה (היא ברשימת הבקשות ה"מוערמות" - התנגשות, או בקשה
+  // שנשארה לא משובצת בלי התנגשות) איננה "טרם טופלה": היא מוצגת למנהל כשכבה, ואם יש לה התנגשות ממשית
+  // היא חוסמת הפצה בנפרד (_countPlatoonConflicts). בלי החריג הזה הכפתור היה נשאר אדום לנצח גם אחרי
+  // שהמנהל הפיץ בפועל כשנשארה בקשה לא משובצת.
+  const unprocessedRequests = (type, requestsKey) => (async () => {
+    const list = (await fetchTableData(requestsKey + '_published')) || [];
+    const open = list.filter(r => r.status !== 'approved');
+    if (open.length === 0) return false;
+    const stackedIds = new Set();
+    await Promise.all(_platoonTableIds(type).map(async tableId => {
+      const st = await fetchTableData(`${_platoonStackedKeyPrefix(type)}_${tableId}_week${week}_year${year}`);
+      (Array.isArray(st) ? st : []).forEach(x => { if (x && x.reqId) stackedIds.add(x.reqId); });
+    }));
+    return open.some(r => !stackedIds.has(r.id));
+  })();
+  checks.push(unprocessedRequests('hadrag', getHadragRequestsKey(week, year)));
+  checks.push(unprocessedRequests('shekem', getShekemRequestsKey(week, year)));
 
   const results = await Promise.all(checks);
   return results.some(Boolean);
@@ -1518,6 +2475,8 @@ async function hasUnitPendingChanges(currentPage, week, year) {
   // ידוע שיש שינוי לא-שמור (אפיון QA - ראו הערה על ה-Promise.all למטה).
   if (typeof hadragStagedBlocks !== 'undefined' && hadragStagedBlocks.some(b => !b.reqId || b.dirty)) return true;
   if (typeof shekemStagedBlocks !== 'undefined' && shekemStagedBlocks.some(b => !b.reqId || b.dirty)) return true;
+  if (typeof unitCancelled !== 'undefined' && (unitCancelled.hadrag.length || unitCancelled.shekem.length)) return true;
+  if (typeof _hasUnsentUnitCells === 'function' && _hasUnsentUnitCells()) return true;
 
   // שאר הבדיקות קריאה-בלבד ועצמאיות זו מזו - מריצים את כולן במקביל (Promise.all) כדי לא
   // לצבור השהיית רשת אמיתית של כל בדיקה בנפרד ברצף (אותה בעיה בדיוק כמו ב-
@@ -1554,6 +2513,68 @@ async function hasUnitPendingChanges(currentPage, week, year) {
 let _exportStatusInFlight = false;
 let _exportStatusRerunQueued = false;
 
+/**
+ * מנתחת את רשימת הבקשות "המוערמות" (שלא שובצו) של טבלת חדר"ג/שק"ם אחת מול נתוני הגריד שלה ומקצה
+ * להן נתיבים. בקשה נחשבת "התנגשות" רק אם היא באמת חופפת בשעות לשיבוץ קיים בגריד (נתיב 0 תפוס), או
+ * לבקשה אחרת שלא שובצה - אז היא מקבלת נתיב 1 ומעלה, זו לצד זו. בקשה שלא שובצה אך כבר אין לה
+ * התנגשות (למשל המשבצת שחסמה אותה התפנתה) איננה התנגשות: היא נשארת "משבצת לא משובצת" בנתיב 0
+ * ואינה חוסמת הפצה.
+ * @returns {{lanes:number[], perDay:number[], conflicts:number}} lanes = נתיב לכל פריט (0 = נתיב הגריד),
+ *   perDay = מספר הנתיבים בכל יום (>= 1), conflicts = מספר הבקשות שבהתנגשות ממשית.
+ */
+function _platoonAnalyzeConflicts(tableData, stacked, allClash) {
+  stacked = Array.isArray(stacked) ? stacked : [];
+  const lanes = new Array(stacked.length).fill(0);
+  const perDay = new Array(7).fill(1);
+  let conflicts = 0;
+  const byDay = {};
+  stacked.forEach((it, i) => {
+    if (!it || typeof it !== 'object') return;   // רשומה פגומה (null וכו') - מתעלמים
+    const d = Number(it.day);
+    if (!Number.isInteger(d) || d < 0 || d > 6) return;
+    (byDay[d] = byDay[d] || []).push(i);
+  });
+  Object.keys(byDay).forEach(d => {
+    const idxs = byDay[d].slice().sort((x, y) => (stacked[x].startRow - stacked[y].startRow) || (x - y));
+    const laneEnds = []; // laneEnds[k] = השורה האחרונה התפוסה בנתיב k על ידי בקשה שלא שובצה
+    idxs.forEach(i => {
+      const it = stacked[i];
+      const start = Number(it.startRow) || 0;
+      const end = start + Math.max(1, Number(it.span) || 1) - 1;
+      const gridClash = !!allClash || (!!tableData && _platoonRangeOccupied(tableData, Number(d), start, Math.min(35, end)));
+      let k = gridClash ? 1 : 0;
+      while (laneEnds[k] !== undefined && laneEnds[k] >= start) k++;
+      laneEnds[k] = end;
+      lanes[i] = k;
+      if (k >= 1) conflicts++;
+    });
+    perDay[d] = Math.max(1, laneEnds.length);
+  });
+  return { lanes, perDay, conflicts };
+}
+
+/**
+ * סופרת את בקשות חדר"ג/שק"ם שנמצאות בהתנגשות ממשית ועדיין לא נפתרו, בשבוע נתון, מכל המתקנים
+ * (ראו _platoonAnalyzeConflicts - בקשה שלא שובצה בלי התנגשות לא נספרת). נקראת דרך fetchTableData
+ * (מודעת שרת מרכזי).
+ */
+async function _countPlatoonConflicts(week, year) {
+  const jobs = [];
+  ['hadrag', 'shekem'].forEach(type => {
+    _platoonTableIds(type).forEach(tableId => jobs.push({
+      stackedKey: `${_platoonStackedKeyPrefix(type)}_${tableId}_week${week}_year${year}`,
+      dataKey: `${_platoonDataKeyPrefix(type)}_${tableId}_week${week}_year${year}`
+    }));
+  });
+  const results = await Promise.all(jobs.map(async j => {
+    const stacked = await Promise.resolve(fetchTableData(j.stackedKey)).catch(() => null);
+    if (!Array.isArray(stacked) || stacked.length === 0) return 0;
+    const data = await Promise.resolve(fetchTableData(j.dataKey)).catch(() => null);
+    return _platoonAnalyzeConflicts(data || {}, stacked).conflicts;
+  }));
+  return results.reduce((a, b) => a + b, 0);
+}
+
 async function updateGlobalExportButtonStatus() {
   const btn = document.getElementById('global-export-btn');
   if (!btn) return;
@@ -1564,14 +2585,26 @@ async function updateGlobalExportButtonStatus() {
     return;
   }
   _exportStatusInFlight = true;
+  const reqWeek = currentWeek, reqYear = currentYear;
   try {
     const isUnitBtn = btn.classList.contains('unit-ready');
-    const hasPending = isUnitBtn
-      ? await hasUnitPendingChanges(AUTH.currentPage(), currentWeek, currentYear)
-      : await hasAnySystemPendingChanges(currentWeek, currentYear);
-
-    btn.classList.toggle('has-pending', hasPending);
-    btn.classList.toggle('all-published', !hasPending);
+    // שתי הבדיקות עצמאיות - רצות במקביל (ברצף כל מחזור הוסיף עוד סבבי רשת מול שרת איטי)
+    const [hasPending, conflicts] = await Promise.all([
+      isUnitBtn
+        ? hasUnitPendingChanges(AUTH.currentPage(), reqWeek, reqYear)
+        : hasAnySystemPendingChanges(reqWeek, reqYear),
+      // "הפץ שינויים" לא הופך לירוק כל עוד יש בחדר"ג/שק"ם בקשות שהתנגשו ועדיין לא נפתרו (שכבות התנגשות)
+      // - לחיצה עליו רק מתריעה (ראו globalExportManager). המצב הסופי נקבע פעם אחת (לא החלפה בשני
+      // שלבים): שינוי class כפול היה מפעיל שוב ושוב את ה-MutationObserver של סממן ההפצה (לולאה).
+      isUnitBtn ? Promise.resolve(0) : _countPlatoonConflicts(reqWeek, reqYear)
+    ]);
+    const showPending = hasPending || conflicts > 0;
+    btn.classList.toggle('has-pending', showPending);
+    btn.classList.toggle('all-published', !showPending);
+    const blockedTitle = conflicts > 0
+      ? `יש ${conflicts} התנגשויות לא פתורות בחדר"ג/שק"ם - יש לגרור כל התנגשות למשבצת פנויה או למחוק אותה לפני ההפצה.`
+      : '';
+    if (!isUnitBtn && btn.title !== blockedTitle) btn.title = blockedTitle;
   } finally {
     _exportStatusInFlight = false;
     if (_exportStatusRerunQueued) {
@@ -1675,6 +2708,21 @@ function _setExportBtnBusy(busy, busyLabel) {
 }
 
 async function globalExportManager() {
+  // השבוע נקבע פעם אחת בכניסה, ובזמן ההפצה אין מעבר שבוע (_lockWeekNav): כל הקריאות/כתיבות שמטה מתייחסות לאותו שבוע
+  const reqWeek = currentWeek, reqYear = currentYear;
+  const releaseNav = _lockWeekNav();
+  try { return await _globalExportManagerImpl(reqWeek, reqYear); } finally { releaseNav(); }
+}
+
+async function _globalExportManagerImpl(reqWeek, reqYear) {
+  // לא מפיצים כל עוד יש התנגשויות לא פתורות בחדר"ג/שק"ם - קודם פותרים (גרירה למשבצת פנויה/מחיקה)
+  const blockedBy = await _countPlatoonConflicts(reqWeek, reqYear);
+  if (blockedBy > 0) {
+    alert(`לא ניתן להפיץ שינויים: יש ${blockedBy} התנגשויות לא פתורות בטבלאות חדר"ג/שק"ם בשבוע זה.
+יש לגרור כל התנגשות למשבצת פנויה, או למחוק אותה, ורק אז להפיץ.`);
+    if (typeof updateGlobalExportButtonStatus === 'function') updateGlobalExportButtonStatus();
+    return;
+  }
   if (!confirm('האם אתה בטוח שברצונך להפיץ את כלל השינויים לשבוע זה? (פעולה זו תאשר את המצב הנוכחי ותנקה סימונים כתומים)')) return;
 
   // רשימת המפתחות השייכים בפועל למנהל (ראו _adminOwnedDraftKeys) - **כל** מפתח ברשימה הזו
@@ -1688,7 +2736,10 @@ async function globalExportManager() {
   // שינויים בטבלאות הגדולות... לא משתנה לירוק", "לא משנה מאיזה טבלה הוא עומד"). ה-allowlist
   // עצמו (לא הסינון מול localStorage) הוא ההגנה מפני דליפת טיוטה של תפקיד אחר - ראו
   // ההיסטוריה בהערה שהייתה כאן קודם.
-  const draftKeysSnapshot = _adminOwnedDraftKeys(currentWeek, currentYear);
+  const draftKeysSnapshot = _adminOwnedDraftKeys(reqWeek, reqYear);
+
+  // שיבוץ ישן שיחידה שחררה ומסך מנהל ישן כתב בחזרה לא יופץ
+  try { await _clearReleasedPlacesInDraft('hadrag', reqWeek, reqYear); await _clearReleasedPlacesInDraft('shekem', reqWeek, reqYear); } catch (e) { console.warn(e); }
 
   _setExportBtnBusy(true, 'בודק שינויים מקבילים...');
   try {
@@ -1698,6 +2749,12 @@ async function globalExportManager() {
       _setExportBtnBusy(true, 'מפיץ שינויים...');
     } else {
       _setExportBtnBusy(true, 'מפיץ שינויים...');
+    }
+
+    // בדיקה חוזרת ממש לפני הכתיבה (בין הלחיצה להפצה עברו שניות - ייתכן שנוספה התנגשות)
+    if ((await _countPlatoonConflicts(reqWeek, reqYear)) > 0) {
+      alert('בזמן ההפצה נוספו התנגשויות בחדר"ג/שק"ם - ההפצה בוטלה. יש לפתור אותן ולנסות שוב.');
+      return;
     }
 
     // בבאצ'ים (לא ברצף אחד-אחד) - ראו הערה זהה ב-_detectConcurrentPublish. שולפים כל מפתח
@@ -1721,7 +2778,7 @@ async function globalExportManager() {
     // 2.5 מרוקנים את רשימות האינדקסים הממתינים בטבלאות המשולבות (קשר/אופטיקה) - ראו
     // MASTER_COMBINED_TABLES - כדי שהסימון הכתום שם יתאפס גם הוא עם ההפצה. חשוב לעשות זאת
     // *לפני* updatePublishIndicator, אחרת הבדיקה הגלובלית עדיין תמצא את הרשימה הישנה.
-    MASTER_COMBINED_TABLES.forEach(tableId => savePendingImportIndexes(tableId, currentWeek, currentYear, []));
+    MASTER_COMBINED_TABLES.forEach(tableId => savePendingImportIndexes(tableId, reqWeek, reqYear, []));
 
     if (typeof updatePublishIndicator === 'function') await updatePublishIndicator();
 
@@ -1732,7 +2789,7 @@ async function globalExportManager() {
     if (typeof saveShekemTables === 'function') saveShekemTables();
 
     if (typeof addNotification === 'function') {
-      addNotification(`📢 המנהל הפיץ שינויים לשבוע ${currentWeek} (${currentYear})`, 'distribute');
+      addNotification(`📢 המנהל הפיץ שינויים לשבוע ${reqWeek} (${reqYear})`, 'distribute');
     }
 
     alert('השינויים הופצו בהצלחה!');
@@ -1779,6 +2836,17 @@ async function _getUnitKesherOpticTopicStatus() {
  * פונקציית ייצוא פלוגה: שומרת את הטיוטה למצב שמאפשר למנהל לייבא.
  */
 async function globalExportUnit() {
+  for (let i = 0; _reqGridOpBusy && i < 300; i++) await new Promise(r => setTimeout(r, 100));   // הזזה שעוד נשמרת - מחכים לה
+  if (isColumnMode()) {
+    alert('בהרשאה לפי עמודה אי אפשר לבצע "שמור ומוכן לייבוא". השינויים שלך כבר נשמרו - משתמש עם הרשאה כללית ליחידה יבצע את השמירה והייבוא.');
+    return;
+  }
+  // כמו בהפצה של המנהל: אין מעבר שבוע באמצע השמירה
+  const releaseNav = _lockWeekNav();
+  try { return await _globalExportUnitImpl(); } finally { releaseNav(); }
+}
+
+async function _globalExportUnitImpl() {
   if (!confirm('האם סיימת את השיבוץ וברצונך לשמור את הנתונים כך שיהיו מוכנים לייבוא על ידי המנהל?')) return;
 
   const topicStatus = await _getUnitKesherOpticTopicStatus();
@@ -1790,6 +2858,11 @@ async function globalExportUnit() {
   // ממירים קודם כל בלוק "ממתין" שנוצר/הוזז בגריד הבקשות (חדר"ג/שק"ם) לרשומת בקשה בפועל -
   // אין כפתור "שמור בקשות" נפרד, "שמור ומוכן לייבוא" הוא הפעולה היחידה ששומרת אותן. אם יש
   // בלוק עם טקסט ריק העדכון עוצר כאן (ראו commitHadragStagedBlocks/commitShekemStagedBlocks).
+  if ([['חדר"ג', hadragStagedBlocks], ['שק"ם', shekemStagedBlocks]].some(([label, blocks]) => {
+    const bad = blocks.some(b => !b.text || !b.text.trim());
+    if (bad) alert(`יש להזין טקסט לכל בקשת ${label} בגריד לפני השמירה.`);
+    return bad;
+  })) return;
   if (typeof commitHadragStagedBlocks === 'function' && !(await commitHadragStagedBlocks())) return;
   if (typeof commitShekemStagedBlocks === 'function' && !(await commitShekemStagedBlocks())) return;
 
@@ -1802,6 +2875,14 @@ async function globalExportUnit() {
   // רשימת המפתחות השייכים בפועל ליחידה הזו (ראו _unitOwnedDraftKeys) - נשלפים ישירות עם
   // fetchTableData (לא סינון מול Object.keys(localStorage)) - ראו הערה זהה ומפורטת יותר
   // ב-globalExportManager.
+  // אם אמצעי נוסף/נמחק ממחשב אחר: שומרים קודם את המסך ממופה לרשימה העדכנית, ורק אז מפרסמים
+  try { if (typeof refreshRowListsCache === 'function') await refreshRowListsCache(); } catch (e) {}
+  await saveCurrentWeek();
+  if (_hasUnsentUnitCells()) {
+    alert('יש שינויים בטבלאות שעדיין לא נשמרו בשרת (בדוק את החיבור). השמירה לייבוא לא בוצעה - נסה שוב בעוד כמה שניות.');
+    return;
+  }
+
   const page = (window.location.pathname.split('/').pop() || '').toLowerCase();
   const draftKeysSnapshot = _unitOwnedDraftKeys(page, currentWeek, currentYear);
 
@@ -1816,8 +2897,12 @@ async function globalExportUnit() {
     }
 
     // בבאצ'ים (לא ברצף אחד-אחד) - ראו הערה זהה ב-globalExportManager/_detectConcurrentPublish.
+    // טבלת דרישה שאף אחד עוד לא ערך בשבוע הזה מיוצאת ריקה (כמו קודם) - אלא אם הקריאה שלה מהשרת נכשלה
+    const ownTableKeys = new Set((UNIT_OWN_TABLES[page] || []).map(id => getStorageKey(id, currentWeek, currentYear)));
     await _runInBatches(draftKeysSnapshot, 8, async (key) => {
-      const data = await fetchTableData(key);
+      let data = await fetchTableData(key);
+      if ((data === null || data === undefined) && ownTableKeys.has(key)
+        && !(typeof DataService !== 'undefined' && DataService.readFailed && DataService.readFailed(key))) data = {};
       if (data === null || data === undefined) return;
       if (typeof DataService !== 'undefined') {
         await DataService.setItem(`${key}_published`, data);
@@ -1846,8 +2931,8 @@ async function globalExportUnit() {
 ================================ */
 
 // מעתיקה גם את מבנה השורות (rowList) כדי לשמור התאמה בין הנתונים לשמות האמצעים.
-function copyRowListToWeek(category, targetWeek, targetYear) {
-  const rows = getRowsForWeek(category, currentWeek, currentYear);
+function copyRowListToWeek(category, targetWeek, targetYear, srcWeek, srcYear) {
+  const rows = getRowsForWeek(category, srcWeek === undefined ? currentWeek : srcWeek, srcYear === undefined ? currentYear : srcYear);
   persist(getRowsStorageKey(category, targetWeek, targetYear), rows);
 }
 
@@ -1866,6 +2951,7 @@ function getKesherOpticCategory(tableId) {
  * מעתיקה את תוכן טבלת קשר/אופטיקה (מנהל או יחידה) משבוע הנוכחי לשבוע יעד שנבחר.
  */
 async function copyWeekToTarget(tableId) {
+  if (isColumnMode()) { alert('בהרשאה לפי עמודה אי אפשר להעתיק או להדביק שבועות שלמים.'); return; }
   const category = getKesherOpticCategory(tableId);
   const catName = category === 'kesher' ? 'תקשוב' : 'אופטיקה';
   const weeksInYear = getWeeksInYear(currentYear);
@@ -1875,77 +2961,221 @@ async function copyWeekToTarget(tableId) {
   if (isNaN(target) || target < 1 || target > weeksInYear) { alert('מספר שבוע לא תקין.'); return; }
   if (target === currentWeek) { alert('שבוע היעד זהה לשבוע הנוכחי.'); return; }
 
-  await saveCurrentWeek();
-  const data = await fetchTableData(getStorageKey(tableId, currentWeek, currentYear));
-  if (!data) { alert('אין נתונים להעתקה בשבוע הנוכחי.'); return; }
+  // שבוע המקור והשנה נקבעים כאן, לפני כל await, ובזמן ההעתקה אין מעבר שבוע - אחרת בשרת איטי המשתמש היה עובר שבוע/
+  // שנה והנתונים היו נכתבים לשנה הלא נכונה
+  const srcWeek = currentWeek, srcYear = currentYear;
+  const releaseNav = _lockWeekNav();
+  try {
+    await saveCurrentWeek();
+    let data = await fetchTableData(getStorageKey(tableId, srcWeek, srcYear));
+    if (_readFailedStrict(getStorageKey(tableId, srcWeek, srcYear)) || _tableLoadFailed[getStorageKey(tableId, srcWeek, srcYear)]) { _warnReadFailed(); return; }
+    if (!data && _isUnitDataTableId(tableId) && document.getElementById(tableId)) data = readTableData(tableId);   // טבלה שעוד לא נערכה
+    if (!data) { alert('אין נתונים להעתקה בשבוע הנוכחי.'); return; }
 
-  await DataService.setItem(getStorageKey(tableId, target, currentYear), data);
-  copyRowListToWeek(category, target, currentYear);
-  alert(`הנתונים הועתקו לשבוע ${target} (${currentYear}).`);
+    await DataService.setItem(getStorageKey(tableId, target, srcYear), data);
+    copyRowListToWeek(category, target, srcYear, srcWeek, srcYear);
+    alert(`הנתונים הועתקו לשבוע ${target} (${srcYear}).`);
+  } finally { releaseNav(); }
+}
+
+/**
+ * "הדבק לכל השנה" בטבלאות חדר"ג/שק"ם של המנהל/**
+ * "הדבק לכל השנה" בטבלאות חדר"ג/שק"ם של המנהל: מעתיקה את מצב הטבלאות המוצג כרגע (שיבוצים וחסימות,
+ * בכל מתקני העמוד) לכל השבועות הבאים באותה שנה ודורסת את מה שיש בהם - בעיקר כדי שחסימות
+ * (תאים שחורים) יישארו בכל השבועות. מועתקת הטיוטה של הטבלאות בלבד (לא מפורסם - ההפצה נעשית כרגיל
+ * בכל שבוע), בלי רשימות הבקשות וההתנגשויות של השבוע; הקישור של שיבוץ לבקשה (reqId) לא מועתק,
+ * כי הבקשות שייכות לשבוע המקור.
+ * @param {'hadrag'|'shekem'} type
+ */
+function _platoonSnapshotFromDom(tbody, keepReqId) {
+  // keepReqId: הצילום של שבוע המקור עצמו שומר את הקישור משיבוץ לבקשה (reqId); רק העותקים לשבועות האחרים מאפסים אותו
+  const d = {};
+  for (let r = 0; r < 36; r++) {
+    for (let c = 0; c < 7; c++) {
+      const cell = tbody.querySelector(`td.platoon-cell[data-row="${r}"][data-col="${c}"]`);
+      if (!cell) continue;
+      const ta = cell.querySelector('textarea');
+      d[`${r}_${c}`] = {
+        val: ta ? ta.value : '',
+        span: cell.rowSpan,
+        disp: cell.style.display,
+        classes: Array.from(cell.classList).filter(cls => ['merged', ...PERSISTABLE_CELL_CLASSES].includes(cls)),
+        reqId: keepReqId ? (cell.dataset.reqId || null) : null
+      };
+    }
+  }
+  return d;
+}
+
+async function applyPlatoonToRestOfYear(type) {
+  if (typeof AUTH !== 'undefined' && typeof AUTH.isAdmin === 'function' && !AUTH.isAdmin()) {
+    alert('ההדבקה לכל השנה זמינה למנהל בלבד.');
+    return;
+  }
+  const reqWeek = currentWeek, reqYear = currentYear;
+  const weeksInYear = getWeeksInYear(reqYear);
+  if (reqWeek >= weeksInYear) { alert('זהו השבוע האחרון בשנה - אין שבועות הבאים להדבקה.'); return; }
+  const ids = _platoonTableIds(type).filter(id => document.getElementById(id));
+  if (ids.length === 0) return;
+  if (ids.some(id => _platoonLoadOk[`${_platoonDataKeyPrefix(type)}_${id}_week${reqWeek}_year${reqYear}`] === false)) { _warnReadFailed(); return; }
+  const label = type === 'hadrag' ? 'חדר"ג (כל המתקנים)' : 'שק"ם';
+  if (!confirm(`פעולה זו תעתיק את טבלאות ${label} (שיבוצים וחסימות) משבוע ${reqWeek} לכל השבועות ${reqWeek + 1}-${weeksInYear} בשנת ${reqYear}, ותדרוס את מה שקיים בהם.
+ההעתקה היא לטיוטה בלבד - ההפצה נעשית כרגיל בכל שבוע.
+
+שיבוצים של בקשות יחידות שכבר קיימים בשבועות האלה נשמרים אם המקום פנוי בטבלה המודבקת.
+
+להמשיך?`)) return;
+
+  const prefix = _platoonDataKeyPrefix(type);
+  const snaps = {};      // העותקים לשבועות האחרים: בלי קישור לבקשות (הבקשות שייכות לשבוע המקור)
+  const srcSnaps = {};   // שבוע המקור עצמו: הקישור לבקשות נשמר (אחרת בקשה מאושרת שלו נראית כ"לא משובצת" ביחידה)
+  ids.forEach(id => {
+    const tb = document.getElementById(id);
+    snaps[id] = _platoonSnapshotFromDom(tb);
+    srcSnaps[id] = _platoonSnapshotFromDom(tb, true);
+  });
+
+  // קודם כותבים את השבוע הנוכחי כפי שהוא מוצג (המקור), ורק אז מעתיקים
+  for (const id of ids) await DataService.setItem(`${prefix}_${id}_week${reqWeek}_year${reqYear}`, srcSnaps[id]);
+
+  const targetWeeks = [];
+  for (let w = reqWeek + 1; w <= weeksInYear; w++) targetWeeks.push(w);
+  const getReqKey = type === 'hadrag' ? getHadragRequestsKey : getShekemRequestsKey;
+  const results = await _runInBatches(targetWeeks, 4, async (w) => {
+    let ok = true;
+    const resetReqIds = new Set();
+    for (const id of ids) {
+      const key = `${prefix}_${id}_week${w}_year${reqYear}`;
+      const merged = JSON.parse(JSON.stringify(snaps[id]));   // עותק נפרד לכל שבוע (לא אובייקט משותף)
+      // שיבוץ שנוצר מבקשה של יחידה באותו שבוע (reqId) נשמר אם המקום פנוי בטבלה המודבקת; אם הטבלה המודבקת תופסת
+      // אותו - המודבק גובר והבקשה חוזרת למצב "ממתינה" (תשובץ/תוערם מחדש) במקום להישאר "מאושרת" בלי שיבוץ
+      const existing = (await fetchTableData(key)) || {};
+      if (_readFailedStrict(key)) { ok = false; continue; }   // שבוע שלא נקרא לא נדרס
+      Object.keys(existing).forEach(k => {
+        const c = existing[k];
+        if (!c || !c.reqId) return;
+        const m = /^(\d+)_(\d+)$/.exec(k);
+        if (!m) return;
+        const r = +m[1], col = +m[2], span = Math.max(1, c.span || 1);
+        if (_platoonRangeOccupied(snaps[id], col, r, r + span - 1)) { resetReqIds.add(c.reqId); return; }
+        for (let i = 0; i < span; i++) { const kk = `${r + i}_${col}`; if (existing[kk]) merged[kk] = existing[kk]; }
+      });
+      ok = (await DataService.setItem(key, merged)) && ok;
+    }
+    if (resetReqIds.size) {
+      const reqKey = getReqKey(w, reqYear);
+      const list = await fetchTableData(reqKey);
+      if (Array.isArray(list)) {
+        let changed = false;
+        list.forEach(r => { if (r && resetReqIds.has(r.id) && r.status === 'approved') { r.status = 'pending'; changed = true; } });
+        if (changed) ok = (await DataService.setItem(reqKey, list)) && ok;
+      }
+    }
+    return ok;
+  });
+  const failed = results.filter(ok => !ok).length;
+  if (typeof updatePublishIndicator === 'function') await updatePublishIndicator();
+  alert(`הטבלאות הועתקו ל-${targetWeeks.length} שבועות (${reqWeek + 1}-${weeksInYear}).`
+    + (failed ? `
+
+שים לב: ${failed} שבועות עדיין לא נשמרו בשרת - הם נשמרו מקומית וייסנכרנו אוטומטית כשהחיבור יחזור.` : ''));
 }
 
 /**
  * מדביקה את תוכן השבוע הנוכחי לכל השבועות הבאים באותה שנה (דורס נתונים קיימים).
- * בנוסף, שומרת ומייצאת (מפרסמת) אוטומטית את דרישות הפלוגות עבור השבוע הנוכחי ועבור כל
- * שבוע שאליו מדביקים:
- * - בטבלת מנהל משולבת (keshertable/optictable) - מפרסמת את טבלאות הבקשה היחידתיות
- *   שמיובאות אליה (ראו SUB_TABLE_MAPS), כדי שלא יווצר פער בין תוכן טבלת המנהל שהודבק
- *   לבין מצב "הדרישה המפורסמת" שהיחידות רואות (checkRequirementChanges קוראת רק מ-_published).
- * - בטבלת בקשה יחידתית עצמה (למשל esukkeshertable, מהעמוד של אותה יחידה) - מפרסמת אותה
- *   עצמה, אחרת טבלת המנהל לא תוכל לייבא ממנה (importFromSubTable קוראת גם היא רק מ-_published)
- *   עבור השבועות שאליהם הודבק, גם אם הטיוטה כן הועתקה.
+ * - בטבלת מנהל משולבת (keshertable/optictable): מועתקת רק טבלת המנהל עצמה (טיוטה) ורשימת
+ *   השורות. טבלאות הדרישות של הגדודים/היחידות (esukkeshertable וכו') לא נוגעים בהן בכלל -
+ *   לא הטיוטה שלהן ולא הגרסה המפורסמת, בשום שבוע (כולל הנוכחי): הדרישות שייכות ליחידות.
+ *   (בעבר ההדבקה הזו דרסה גם את הדרישות של כל הגדודים לכל השנה - באג שדווח ותוקן.)
+ * - בטבלת בקשה יחידתית עצמה (למשל esukkeshertable, מהעמוד של אותה יחידה): מועתקת הטבלה של
+ *   אותה יחידה לשבועות הבאים וגם מפורסמת (שמורה ומוכנה לייבוא), אחרת טבלת המנהל לא תוכל
+ *   לייבא ממנה (importFromSubTable קוראת רק מ-_published) עבור השבועות שאליהם הודבק.
  */
 async function applyWeekToRestOfYear(tableId) {
+  if (isColumnMode()) { alert('בהרשאה לפי עמודה אי אפשר להעתיק או להדביק שבועות שלמים.'); return; }
   const category = getKesherOpticCategory(tableId);
   const catName = category === 'kesher' ? 'תקשוב' : 'אופטיקה';
   const weeksInYear = getWeeksInYear(currentYear);
   if (currentWeek >= weeksInYear) { alert('זהו השבוע האחרון בשנה - אין שבועות הבאים להדבקה.'); return; }
-  if (!confirm(`פעולה זו תעתיק את תוכן טבלת ${catName} משבוע ${currentWeek} לכל השבועות ${currentWeek + 1}-${weeksInYear} בשנת ${currentYear}, ותדרוס את הנתונים הקיימים בהם.\nבנוסף, דרישות הפלוגות של השבוע הנוכחי יישמרו ויוצאו אוטומטית לכל אותם שבועות.\n\nלהמשיך?`)) return;
+  const isMasterTable = MASTER_COMBINED_TABLES.includes(tableId);
+  const confirmExtra = isMasterTable
+    ? 'הפעולה משפיעה על טבלת המנהל בלבד - הדרישות של הגדודים והיחידות לא ישתנו.'
+    : 'בנוסף, הטבלה של היחידה תישמר ותוצא (מוכנה לייבוא) בכל אותם שבועות.';
+  if (!confirm(`פעולה זו תעתיק את תוכן טבלת ${catName} משבוע ${currentWeek} לכל השבועות ${currentWeek + 1}-${weeksInYear} בשנת ${currentYear}, ותדרוס את הנתונים הקיימים בהם.\n${confirmExtra}\n\nלהמשיך?`)) return;
 
+  const srcWeek = currentWeek, srcYear = currentYear;
+  const releaseNav = _lockWeekNav();
+  try {
   await saveCurrentWeek();
-  const data = await fetchTableData(getStorageKey(tableId, currentWeek, currentYear));
+  let data = await fetchTableData(getStorageKey(tableId, srcWeek, srcYear));
+  if (_readFailedStrict(getStorageKey(tableId, srcWeek, srcYear)) || _tableLoadFailed[getStorageKey(tableId, srcWeek, srcYear)]) { _warnReadFailed(); return; }
+  if (!data && _isUnitDataTableId(tableId) && document.getElementById(tableId)) data = readTableData(tableId);   // טבלה שעוד לא נערכה
   if (!data) { alert('אין נתונים להעתקה בשבוע הנוכחי.'); return; }
 
-  const isMasterCombined = MASTER_COMBINED_TABLES.includes(tableId);
-  const subTableConfigs = isMasterCombined ? (SUB_TABLE_MAPS[tableId] || []) : [{ sourceTableId: tableId }];
-  const subTableSnapshots = {};
-  for (const cfg of subTableConfigs) {
-    subTableSnapshots[cfg.sourceTableId] = (cfg.sourceTableId === tableId)
-      ? data
-      : await fetchTableData(getStorageKey(cfg.sourceTableId, currentWeek, currentYear));
-  }
-  for (const cfg of subTableConfigs) {
-    const snap = subTableSnapshots[cfg.sourceTableId];
-    if (!snap) continue;
-    await DataService.setItem(getStorageKey(cfg.sourceTableId, currentWeek, currentYear) + '_published', snap);
+  // טבלת יחידה: שומרת ומפרסמת גם את השבוע הנוכחי. טבלת מנהל: לא נוגעים בשום טבלת יחידה.
+  if (!isMasterTable) {
+    await DataService.setItem(getStorageKey(tableId, srcWeek, srcYear) + '_published', data);
   }
 
-  let count = 0;
-  for (let w = currentWeek + 1; w <= weeksInYear; w++) {
-    await DataService.setItem(getStorageKey(tableId, w, currentYear), data);
-    copyRowListToWeek(category, w, currentYear);
-
-    for (const cfg of subTableConfigs) {
-      const snap = subTableSnapshots[cfg.sourceTableId];
-      if (!snap) continue;
-      const subKey = getStorageKey(cfg.sourceTableId, w, currentYear);
-      if (cfg.sourceTableId !== tableId) {
-        await DataService.setItem(subKey, snap);
-      }
-      await DataService.setItem(subKey + '_published', snap);
+  const targetWeeks = [];
+  for (let w = srcWeek + 1; w <= weeksInYear; w++) targetWeeks.push(w);
+  const rowsForYear = getRowsForWeek(category, srcWeek, srcYear);
+  const results = await _runInBatches(targetWeeks, 8, async (w) => {
+    let ok = await DataService.setItem(getStorageKey(tableId, w, srcYear), data);
+    if (!isMasterTable) {
+      ok = (await DataService.setItem(getStorageKey(tableId, w, srcYear) + '_published', data)) && ok;
     }
-
-    count++;
-  }
+    // רשימת השורות (אמצעים) זהה לשבוע המקור, כדי שהנתונים שהודבקו יתיישרו לאותן שורות
+    await DataService.setItem(getRowsStorageKey(category, w, srcYear), rowsForYear);
+    return ok;
+  });
+  const count = targetWeeks.length;
+  const failedWrites = results.filter(ok => !ok).length;
 
   if (typeof updatePublishIndicator === 'function') await updatePublishIndicator();
 
-  alert(`הנתונים הועתקו ל-${count} שבועות (${currentWeek + 1}-${weeksInYear}), כולל שמירה וייצוא אוטומטיים של דרישות הפלוגות.`);
+  const doneMsg = isMasterTable
+    ? `הנתונים הועתקו ל-${count} שבועות (${srcWeek + 1}-${weeksInYear}) בטבלת המנהל בלבד. הדרישות של הגדודים לא שונו.`
+    : `הנתונים הועתקו ל-${count} שבועות (${srcWeek + 1}-${weeksInYear}), כולל שמירה וייצוא אוטומטיים של הדרישות.`;
+  alert(doneMsg + (failedWrites ? `\n\nשים לב: ${failedWrites} שבועות עדיין לא נשמרו בשרת - הם נשמרו מקומית וייסנכרנו אוטומטית כשהחיבור יחזור.` : ''));
+  } finally { releaseNav(); }
 }
 
 /**
  * מייצרת ומציגה כפתורי ניווט מהיר לשבועות הסמוכים (טווח של +-2 שבועות).
  */
+/** האם (שבוע, שנה) הוא השבוע הנוכחי האמיתי לפי התאריך של היום - לצביעת כפתור השבוע הנוכחי. */
+function _isRealCurrentWeek(week, year) {
+  const c = getCurrentWeekAndYear();
+  return c.week === week && c.year === year;
+}
+
+/**
+ * כמה שבועות להציג מכל צד של השבוע הנצפה בסרגל כפתורי השבועות - לפי הרוחב הפנוי בסרגל, כדי
+ * לנצל את המקום (מסך רחב מציג הרבה שבועות, מסך צר - מעט). מינימום 2, מקסימום 10.
+ * @param {HTMLElement} container - מיכל הכפתורים (#pageNumbers וכו'); הסרגל שמכיל אותו כולל גם את חצי הניווט.
+ */
+function _weekBarHalfSpan(container) {
+  const host = container && container.parentElement;
+  const hostW = host ? host.clientWidth : 0;
+  if (!hostW) return 2; // הסרגל מוסתר כרגע (רוחב 0) - ברירת מחדל
+  let used = 24; // ריווח פנימי של הסרגל
+  host.querySelectorAll(':scope > button').forEach(b => { used += b.offsetWidth + 8; });
+  const slot = 70 + 6; // רוחב כפתור שבוע + רווח
+  const slots = Math.floor((hostW - used + 6) / slot);
+  return Math.max(2, Math.min(10, Math.floor((slots - 1) / 2)));
+}
+
+// התאמה מחדש כשמשנים את גודל החלון
+let _weekBarResizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(_weekBarResizeTimer);
+  _weekBarResizeTimer = setTimeout(() => {
+    if (typeof renderPageNumbers === 'function') renderPageNumbers();
+    if (typeof renderPageNumbers2 === 'function') renderPageNumbers2();
+  }, 200);
+});
+
 function renderPageNumbers() {
   const containers = ['pageNumbers', 'pageNumbers-optic', 'pageNumbers2'];
   containers.forEach(id => {
@@ -1954,7 +3184,8 @@ function renderPageNumbers() {
       container.innerHTML = '';
       // סדר הופעה הפוך (מהשבוע הגדול לקטן) - כדי שבתצוגה (RTL) השבוע הגדול/מאוחר יותר
       // יופיע בצד שמאל והקטן/מוקדם יותר בצד ימין, בהתאמה לכפתורי "הבא"/"קודם" שהוחלפו (אפיון QA).
-      for (let offset = 2; offset >= -2; offset--) {
+      const half = _weekBarHalfSpan(container);
+      for (let offset = half; offset >= -half; offset--) {
         let week = currentWeek + offset, year = currentYear;
         if (week < 1) { const prevYearWeeks = getWeeksInYear(year - 1); week += prevYearWeeks; year--; }
         if (week > getWeeksInYear(year)) { week -= getWeeksInYear(year); year++; }
@@ -1962,6 +3193,7 @@ function renderPageNumbers() {
         btn.textContent = `${week} (${year})`;
         btn.onclick = () => loadWeek(year, week);
         if (week === currentWeek && year === currentYear) btn.classList.add('active-week');
+        if (_isRealCurrentWeek(week, year)) { btn.classList.add('real-current-week'); btn.title = 'השבוע הנוכחי'; }
         container.appendChild(btn);
       }
     }
@@ -2013,10 +3245,11 @@ function readHipokData() {
 async function saveHipokData() {
   const table = document.getElementById('hipoktable');
   if (!table) return;
+  if (_gridShownFor['hipoktable'] !== currentWeek + '_' + currentYear) return;   // הטבלה עוד של השבוע הקודם - לא נשמרת תחת השבוע החדש
   const data = readHipokData();
   const key = getStorageKey('hipoktable', currentWeek, currentYear);
   if (typeof DataService !== 'undefined') {
-    await DataService.setItem(key, data);
+    await persistIfChanged(key, data);
   } else {
     localStorage.setItem(key, JSON.stringify(data));
   }
@@ -2064,10 +3297,12 @@ async function _loadHipokDataImpl(week, year) {
     const saved = localStorage.getItem(key);
     if (saved) data = JSON.parse(saved);
   }
+  if (_readFailedStrict(key)) { _gridShownFor['hipoktable'] = null; return; }   // לא נטען מהשרת: לא מציגים ריק ולא שומרים ממנו
 
   // אם כבר עברו לשבוע/שנה אחרים בזמן שהבקשה הזו הייתה באוויר - זורקים את התוצאה (ראו הערה
   // מקבילה ומפורטת ב-loadTableData).
   if (week !== currentWeek || year !== currentYear) return;
+  _gridShownFor['hipoktable'] = week + '_' + year;   // הטבלה על המסך היא של השבוע הזה - רק אז מותר לשמור ממנה
 
   // ממלאים כל תא ישירות לערך הסופי שלו (מהנתון השמור אם קיים, אחרת ריק) - במעבר אחד, בלי
   // שלב-ביניים שמרוקן הכל קודם (אותה תבנית באג בדיוק כמו ב-loadTableData - ראו שם: "הנתונים
@@ -2119,6 +3354,26 @@ function getHipokEntriesKey(week, year) { return `hipokEntries_week${week}_year$
  * @param {number} year - השנה
  * @returns {Promise<Array<Object>>} מערך אובייקטי בקשות מענה רפואי
  */
+/**
+ * האם הקריאה האחרונה של המפתח מהשרת נכשלה (שגיאה/זמן קצוב). קריאה כושלת מחזירה עותק מקומי ישן או כלום - וקוד שמשנה את
+ * הנתונים וכותב אותם בחזרה היה דורס בשרת את הרשימה/הטבלה האמיתית (בקשות של כל היחידות, שיבוצי המנהל) בנתונים חלקיים או ריקים.
+ */
+function _readFailedStrict(key) {
+  return typeof DataService !== 'undefined' && !!DataService.readFailed && DataService.readFailed(key);
+}
+
+/** קוראת רשימה (בקשות/מענים) לפני שינוי שלה. מחזירה null אם הקריאה מהשרת נכשלה - אז אסור לשנות אותה ולכתוב בחזרה. */
+async function _readListStrict(key) {
+  const data = (typeof DataService !== 'undefined') ? await DataService.getItem(key) : JSON.parse(localStorage.getItem(key) || 'null');
+  if (_readFailedStrict(key)) return null;
+  return Array.isArray(data) ? data : [];
+}
+
+function _warnReadFailed() {
+  const msg = 'לא ניתן היה לקרוא את הנתונים מהשרת, ולכן הפעולה בוטלה ושום דבר לא שונה. בדוק את החיבור ונסה שוב בעוד רגע.';
+  if (typeof isColumnMode === 'function' && isColumnMode() && typeof _flashNavNotice === 'function') _flashNavNotice(msg); else alert(msg);
+}
+
 async function loadHipokEntries(week, year) {
   const key = getHipokEntriesKey(week, year);
   if (typeof DataService !== 'undefined') {
@@ -2153,10 +3408,41 @@ async function saveHipokEntriesList(entries, week, year) {
  * @param {string} [color] - מחלקת צבע היחידה
  * @returns {Array<Object>} הרשימה המעודכנת
  */
+/**
+ * רשימות משותפות (בקשות כיתות/שק"ם/מענה רפואי) נכתבות כקובץ שלם: שני משתמשים שמוסיפים באותו רגע - האחרון דורס את הראשון.
+ * אחרי הכתיבה בודקים מול השרת (פעמיים, בהשהיה) שהרשומות שלנו עדיין שם / שהמחוקות לא חזרו, ומתקנים בכתיבה נוספת.
+ * רצה ברקע ולא חוסמת את המסך.
+ */
+const _reassertDeleted = new Set();   // רשומות שהמשתמש מחק בעצמו: האימות לעולם לא מחזיר אותן
+function _reassertListEntries(key, mine, goneIds) {
+  const gone = goneIds || [];
+  gone.forEach(id => _reassertDeleted.add(id));
+  if ((!mine || !mine.length) && !gone.length) return;
+  (async () => {
+    // שני סבבים קצרים בלבד: סבב מאוחר יותר עלול להחזיר רשומה שמישהו אחר (למשל המנהל) מחק בכוונה
+    for (const delay of [1500, 3500]) {
+      await new Promise(r => setTimeout(r, delay + Math.floor(Math.random() * 400)));
+      if (typeof DataService === 'undefined' || !DataService.readServer) return;
+      const res = await DataService.readServer(key);
+      if (!res || !res.ok) continue;
+      const list = Array.isArray(res.data) ? res.data : [];
+      const missing = (mine || []).filter(e => e && !_reassertDeleted.has(e.id) && !list.some(x => x && x.id === e.id));
+      const resurrected = list.some(x => x && gone.includes(x.id));
+      if (!missing.length && !resurrected) continue;
+      if (DataService.hasPendingWrite && DataService.hasPendingWrite(key)) continue;   // כתיבה אחרת שלנו עדיין בדרך
+      await DataService.setItem(key, list.filter(x => !(x && gone.includes(x.id))).concat(missing));
+    }
+  })().catch(e => console.warn('list verify failed', e));
+}
+
 async function addHipokEntry(type, day, time, text = '', color = '') {
-  const entries = await loadHipokEntries(currentWeek, currentYear);
-  entries.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), type, day, time, text, color });
-  await saveHipokEntriesList(entries, currentWeek, currentYear);
+  const w = currentWeek, y = currentYear;
+  const entries = await _readListStrict(getHipokEntriesKey(w, y));
+  if (!entries) { _warnReadFailed(); return []; }
+  const newEntry = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), type, day, time, text, color };
+  entries.push(newEntry);
+  await saveHipokEntriesList(entries, w, y);
+  _reassertListEntries(getHipokEntriesKey(w, y), [newEntry], []);
   return entries;
 }
 
@@ -2166,8 +3452,13 @@ async function addHipokEntry(type, day, time, text = '', color = '') {
  * @returns {Array<Object>} הרשימה המעודכנת לאחר המחיקה
  */
 async function deleteHipokEntry(id) {
-  const entries = (await loadHipokEntries(currentWeek, currentYear)).filter(e => e.id !== id);
-  await saveHipokEntriesList(entries, currentWeek, currentYear);
+  const w = currentWeek, y = currentYear;
+  const loaded = await _readListStrict(getHipokEntriesKey(w, y));
+  if (!loaded) { _warnReadFailed(); return []; }
+  const entries = loaded.filter(e => e.id !== id);
+  _reassertDeleted.add(id);
+  await saveHipokEntriesList(entries, w, y);
+  _reassertListEntries(getHipokEntriesKey(w, y), [], [id]);
   return entries;
 }
 
@@ -2291,20 +3582,44 @@ async function saveHipokImportedIds(ids, week, year) {
 /**
  * מייבאת את בקשות המענים הרפואיים של היחידות לתוך טבלת המענים הרפואיים של המנהל מול מגבלת המשבצות.
  */
+let _hipokImportBusy = false;
+
 async function importHipukim() {
+  // מניעת לחיצה כפולה בזמן שהייבוא רץ (הרשימה "יובאו" נשמרת רק בסוף) - אחרת אותו מענה היה מיובא פעמיים
+  if (_hipokImportBusy) return;
+  _hipokImportBusy = true;
+  const importBtn = document.querySelector('button[onclick="importHipukim()"]');
+  const importBtnLabel = importBtn ? importBtn.textContent : '';
+  if (importBtn) { importBtn.disabled = true; importBtn.textContent = 'מייבא...'; }
+  try {
+    await _importHipukimImpl();
+  } finally {
+    _hipokImportBusy = false;
+    if (importBtn) { importBtn.disabled = false; importBtn.textContent = importBtnLabel; }
+  }
+}
+
+async function _importHipukimImpl() {
   const table = document.getElementById('hipoktable');
   if (!table) { alert('טבלת המענים הרפואיים לא נמצאה'); return; }
 
+  // אותו שבוע/שנה לכל אורך הפעולה (ניווט באמצע לא יערבב שבועות)
+  const reqWeek = currentWeek, reqYear = currentYear;
+
   // מייבאים רק מענים רפואיים שהיחידה שמרה ופרסמה בפועל ("שמור ומוכן לייבוא") - לא בקשה שהוקלדה
-  // ועדיין לא נשמרה על ידי היחידה (אפיון QA).
-  const publishedKey = getHipokEntriesKey(currentWeek, currentYear) + '_published';
-  const allEntries = (await fetchTableData(publishedKey)) || [];
+  // ועדיין לא נשמרה על ידי היחידה (אפיון QA). שתי הקריאות מהשרת רצות במקביל (בעבר ברצף - כפל השהיה).
+  const publishedKey = getHipokEntriesKey(reqWeek, reqYear) + '_published';
+  const [publishedList, importedIds] = await Promise.all([
+    fetchTableData(publishedKey),
+    loadHipokImportedIds(reqWeek, reqYear)
+  ]);
+  const allEntries = publishedList || [];
   if (allEntries.length === 0) {
     alert('אין מענים רפואיים מאושרים (לא בוצע שמירה לייבוא) לשבוע זה.');
     return;
   }
+  if (reqWeek !== currentWeek || reqYear !== currentYear) return;
 
-  const importedIds = await loadHipokImportedIds(currentWeek, currentYear);
   const importedIdSet = new Set(importedIds);
   const entries = allEntries.filter(entry => !importedIdSet.has(entry.id));
 
@@ -2362,7 +3677,16 @@ async function importHipukim() {
 
     slotCounters[key] = slot + 1; // start searching from next slot next time
 
-    if (targetTimeInput && entry.time) targetTimeInput.value = entry.time;
+    if (targetTimeInput && entry.time) {
+      targetTimeInput.value = entry.time;
+      // השדות הנראים לעין (מ-/עד-) מתעדכנים מיד - בעבר הם התמלאו רק ברענון/טעינה הבאים, ולכן
+      // השעה המיובאת הופיעה בטבלה באיחור ("לוקח זמן לייבא את השעה").
+      const tm = String(entry.time).trim().match(/^((?:[01]\d|2[0-3]):[0-5]\d)\s*-\s*((?:[01]\d|2[0-3]):[0-5]\d)$/);
+      const fromEl = targetWrapper ? targetWrapper.querySelector('.time-part-from') : null;
+      const toEl = targetWrapper ? targetWrapper.querySelector('.time-part-to') : null;
+      if (fromEl) fromEl.value = tm ? tm[1] : '';
+      if (toEl) toEl.value = tm ? tm[2] : '';
+    }
     if (targetTaskInput && entry.text) targetTaskInput.value = entry.text;
 
     if (targetWrapper) {
@@ -2376,14 +3700,20 @@ async function importHipukim() {
     newlyImportedIds.push(entry.id);
   });
 
-  await saveHipokImportedIds([...importedIds, ...newlyImportedIds], currentWeek, currentYear);
-  saveHipokData();
-  if (typeof updateHipokConflictHighlight === 'function') updateHipokConflictHighlight(currentWeek, currentYear);
+  // השמירות לשרת (רשימת המזהים שיובאו + טבלת המנהל) יוצאות מיד אך לא ממתינים להן לפני שמראים למשתמש
+  // את התוצאה - בעבר ההודעה "יובאו בהצלחה" הופיעה רק אחרי שהשמירה לשרת הסתיימה (שניות מול SharePoint),
+  // וזה מה שנראה כ"הייבוא איטי". הנתונים כבר מוצגים בטבלה, והשמירה ממשיכה ברקע.
+  const saves = Promise.all([
+    saveHipokImportedIds([...importedIds, ...newlyImportedIds], reqWeek, reqYear),
+    saveHipokData()
+  ]).catch(err => console.error('hipok import save failed', err));
+  if (typeof updateHipokConflictHighlight === 'function') updateHipokConflictHighlight(reqWeek, reqYear);
   if (overflow.length > 0) {
     alert(`יובאו ${entries.length - overflow.length} מענים רפואיים.\n${overflow.length} לא נכנסו (חריגה מ-6 משבצות).`);
   } else {
     alert(`יובאו ${entries.length} מענים רפואיים בהצלחה`);
   }
+  await saves;
 }
 
 /* ================================
@@ -2414,6 +3744,7 @@ function addNewRow(tableId, autoSave = true) {
   const coDesc = _coDesc(tableId);
   if (coDesc && coDesc.kind === 'modiein' && table._coPlan) {
     tbody.insertAdjacentHTML('beforeend', _coModieinRowHtml(coDesc, table._coPlan, tbody.rows.length, table));
+    if (isColumnMode()) _applyColumnLocks(table);
     if (autoSave) saveCurrentWeek();
     return;
   }
@@ -2446,7 +3777,9 @@ function initDynamicRows() {
       const tbody = row.parentElement;
       const isLastRow = row === tbody.lastElementChild;
       if (isLastRow && input.value.trim() !== '') { addNewRow(tableId, true); }
-      if (row.cells[0] && row.cells[0].textContent.trim() !== "נושא שבוע" && isRowEmpty(row)) {
+      // בטבלאות הדרישה של יחידה לא מסירים שורה שהתרוקנה: כמה אנשים עורכים אותן במקביל, והסרה הייתה מזיזה את השורות
+      // של כולם (שורות ריקות בסוף נעלמות בטעינה הבאה)
+      if (!_isUnitDataTableId(tableId) && row.cells[0] && row.cells[0].textContent.trim() !== "נושא שבוע" && isRowEmpty(row)) {
         if (tbody.rows.length > 2) { row.remove(); saveCurrentWeek(); }
       }
     });
@@ -2460,12 +3793,40 @@ function initDynamicRows() {
  * @param {number} targetStartCol - עמודת התחלה ביעד
  * @param {number} [sourceCols] - מספר עמודות במקור
  */
-async function importFromSubTable(sourceTableId, targetTableId, targetStartCol, sourceCols) {
+/**
+ * ייבוא מהיחידות מביא רק מה שהיחידה שינתה מאז שהמנהל ראה/אישר אותו (אותם תאים שמסומנים בכתום), כך שערכים שהמנהל מחק או
+ * שינה בעצמו אחרי ייבוא קודם לא נדרסים. ייבוא מלא (דורס הכל) - בלחיצה על כפתור הייבוא עם Shift.
+ */
+function _importFullRequested() {
+  const e = window.event;
+  return !!(e && e.shiftKey);
+}
+const _FULL_IMPORT_CONFIRM = 'ייבוא מלא מביא מחדש את כל הערכים מהיחידה, וידרוס גם שינויים ומחיקות שעשית בטבלה בעצמך. להמשיך?';
+function _importSummary(stats, full) {
+  if (full) return `יובאו כל הנתונים מחדש (ייבוא מלא): ${stats.imported} תאים.`;
+  let msg = stats.imported || stats.cleared ? `יובאו ${stats.imported + stats.cleared} שינויים מהיחידה` : 'אין שינויים חדשים מהיחידה';
+  if (stats.cleared) msg += ` (מתוכם ${stats.cleared} תאים שהיחידה רוקנה)`;
+  msg += '.';
+  if (stats.kept) msg += `\n${stats.kept} תאים ששינית או מחקת בעצמך לא שונו.`;
+  return msg + '\nלייבוא מלא (דורס הכל) - לחץ על כפתור הייבוא כשמקש Shift לחוץ.';
+}
+
+async function importFromSubTable(sourceTableId, targetTableId, targetStartCol, sourceCols, silent, full) {
+  if (full === undefined) full = _importFullRequested();   // נקרא מיד, לפני כל await
+  if (full && !silent && !confirm(_FULL_IMPORT_CONFIRM)) return 'cancel';
+  // silent = מצב "ייבא הכל" (importAllFromBattalions): בלי חלונות הודעה לכל גדוד; מחזירה 'ok' / 'nodata' / 'fail'
   const target = document.getElementById(targetTableId);
-  if (!target) return;
-  const key = getStorageKey(sourceTableId, currentWeek, currentYear) + '_published';
-  const data = await fetchTableData(key);
-  if (!data) { alert(`אין נתונים מאושרים (לא בוצע ייצוא) לשבוע ${currentWeek}`); return; }
+  if (!target) return 'fail';
+  // השבוע נקבע פעם אחת, ובזמן הייבוא אין מעבר שבוע (_lockWeekNav) - אחרת נתוני שבוע אחד נכתבו לתצוגה/מפתחות של שבוע אחר
+  const reqWeek = currentWeek, reqYear = currentYear;
+  const releaseNav = _lockWeekNav();
+  try {
+  const key = getStorageKey(sourceTableId, reqWeek, reqYear) + '_published';
+  let data = await fetchTableData(key);
+  if (!data) {
+    if (!silent) alert(`אין נתונים מאושרים (לא בוצע ייצוא) לשבוע ${reqWeek}`);
+    return 'nodata';
+  }
   
   // טבלת מנהל משולבת: הפלוגות של הגדוד הזה (כולל חדשות) נמצאות לפי מפתח אחסון ולא לפי אינדקס
   // עמודה - אחרי הוספה/הסרת פלוגות מיקום העמודות בטבלה משתנה. עמודת הבסיס הראשונה של הגדוד
@@ -2478,7 +3839,7 @@ async function importFromSubTable(sourceTableId, targetTableId, targetStartCol, 
   const targetDataCols = coDesc ? coDesc.dataCols : (target.tBodies[0].rows[0].cells.length - 1);
 
   // Get manager's published data to compare
-  const managerPublishedKey = getStorageKey(targetTableId, currentWeek, currentYear) + '_published';
+  const managerPublishedKey = getStorageKey(targetTableId, reqWeek, reqYear) + '_published';
   const managerPublishedData = await fetchTableData(managerPublishedKey) || {};
 
   // רשימת האינדקסים הממתינים להפצה בטבלה המשולבת (ראו MASTER_COMBINED_TABLES) - הייבוא הוא
@@ -2486,13 +3847,41 @@ async function importFromSubTable(sourceTableId, targetTableId, targetStartCol, 
   // שטרם הופצו, ולא ישתנה כתוצאה מעריכה ישירה של המנהל.
   const isMasterCombined = MASTER_COMBINED_TABLES.includes(targetTableId);
   const pendingSet = isMasterCombined
-    ? new Set(await loadPendingImportIndexes(targetTableId, currentWeek, currentYear))
+    ? new Set(await loadPendingImportIndexes(targetTableId, reqWeek, reqYear))
     : null;
+
+  // קובץ הגדוד לפי רשימת האמצעים של המנהל לשבוע הזה
+  const sourceInfo = _rowTableInfo(sourceTableId);
+  if (sourceInfo) data = _alignDataToList(data, getRowsForWeek(sourceInfo.cat, reqWeek, reqYear), sourceInfo.cols);
 
   const inputByKey = new Map();
   (coDesc ? _coKeyedInputs(target, coDesc) : []).forEach(o => inputByKey.set(String(o.key), o.input));
-  Object.entries(data).forEach(([indexStr, value]) => {
-    if (value === undefined || value === null || String(value).trim() === '') return;
+  // מה שהמנהל כבר ראה/אישר מכל תא של היחידה (אותו מידע שמסמן בכתום)
+  const ackKey = getAckStorageKey(targetTableId, reqWeek, reqYear);
+  const ackData = (await fetchTableData(ackKey)) || {};
+  // אחת הקריאות נכשלה (אישורי המנהל, פרסום המנהל, רשימת הממתינים או נתוני היחידה): ייבוא עכשיו היה דורס שינויים של המנהל
+  // ומוחק סימונים/אישורים של גדודים אחרים
+  if ([ackKey, key, managerPublishedKey].concat(isMasterCombined ? [getPendingImportKey(targetTableId, reqWeek, reqYear)] : []).some(k => _readFailedStrict(k))) {
+    if (!silent) _warnReadFailed();
+    return 'fail';
+  }
+  const ackPrefix = sourceTableId + '_';
+  const unitValues = new Map();   // מפתח בטבלת היחידה -> {raw, text}
+  Object.entries(data).forEach(([k, v]) => {
+    if (k.slice(0, 2) === '__') return;
+    const raw = v === undefined || v === null ? '' : String(v);
+    unitValues.set(k, { raw, text: raw.trim() });
+  });
+  // תאים שהיחידה רוקנה מאז (אושרו קודם עם ערך, ועכשיו ריקים)
+  if (!full) {
+    Object.keys(ackData).forEach(ak => {
+      if (ak.indexOf(ackPrefix) !== 0) return;
+      const k = ak.slice(ackPrefix.length);
+      if (!unitValues.has(k)) unitValues.set(k, { raw: '', text: '' });
+    });
+  }
+  const stats = { imported: 0, cleared: 0, kept: 0 };
+  unitValues.forEach(({ raw: value, text: subVal }, indexStr) => {
     // פלוגה שנוספה: אותו מפתח בדיוק בטבלת היחידה ובטבלת המנהל (x<מזהה>_<שורה>).
     // פלוגה מקורית: מפתח מספרי של היחידה (שורה*עמודות-יחידה + עמודה) -> מפתח בטבלת המנהל.
     const px = _coParseExtraKey(indexStr);
@@ -2508,11 +3897,19 @@ async function importFromSubTable(sourceTableId, targetTableId, targetStartCol, 
     }
     const input = inputByKey.get(String(targetKey));
     if (!input) return; // הפלוגה לא קיימת בטבלת המנהל בשבוע הזה (הוסרה / מחוץ לטווח) או שורה שלא קיימת
+    const ackVal = ackData[ackPrefix + indexStr];
+    if (!full && ackVal !== undefined && subVal === ackVal) {
+      // היחידה לא שינתה את התא מאז שהמנהל אישר אותו: לא נוגעים במה שהמנהל עשה בו
+      if (subVal !== '' && input.value.trim() !== subVal) stats.kept++;
+      return;
+    }
+    if (subVal === '' && (full || ackVal === undefined || ackVal === '')) return;   // אין מה להביא
     const targetCell = input.closest('td');
-    input.value = value;
+    input.value = subVal === '' ? '' : value;
+    if (subVal === '') stats.cleared++; else stats.imported++;
     // Compare with manager's published data
     const publishedVal = managerPublishedData[targetKey] || '';
-    if (value !== publishedVal) {
+    if ((subVal === '' ? '' : value) !== publishedVal) {
       if (targetCell) targetCell.classList.add('conflict-overlap');
       if (pendingSet) pendingSet.add(targetKey);
     } else {
@@ -2520,21 +3917,90 @@ async function importFromSubTable(sourceTableId, targetTableId, targetStartCol, 
       if (pendingSet) pendingSet.delete(targetKey);
     }
   });
-  if (pendingSet) savePendingImportIndexes(targetTableId, currentWeek, currentYear, [...pendingSet]);
+  if (pendingSet) savePendingImportIndexes(targetTableId, reqWeek, reqYear, [...pendingSet]);
   saveCurrentWeek();
-  const ackKey = getAckStorageKey(targetTableId, currentWeek, currentYear);
-  const ackData = (await fetchTableData(ackKey)) || {};
-  Object.entries(data).forEach(([indexStr, value]) => {
-    const subVal = value !== undefined && value !== null ? String(value).trim() : '';
-    ackData[`${sourceTableId}_${indexStr}`] = subVal;
-  });
+  unitValues.forEach(({ text }, indexStr) => { ackData[ackPrefix + indexStr] = text; });
   persist(ackKey, ackData);
+  importFromSubTable.lastStats = stats;
 
   if (targetTableId === 'keshertable') recalcAll(targetTableId);
   else recalcAll(targetTableId, tableConfigs[targetTableId]);
   checkRequirementChanges(targetTableId);
-  if (typeof updateGlobalExportButtonStatus === 'function') await updateGlobalExportButtonStatus();
-  alert(`יובאו נתונים בהצלחה`);
+  if (!silent && typeof updateGlobalExportButtonStatus === 'function') await updateGlobalExportButtonStatus();
+  if (!silent) alert(_importSummary(stats, full));
+  return 'ok';
+  } finally { releaseNav(); }
+}
+
+/**
+ * "ייבא הכל" בטבלת קשר/אופטיקה של המנהל: מייבאת ברצף את הנתונים המאושרים של כל הגדודים (אותה פעולה בדיוק
+ * כמו כפתור "ייבוא" של כל גדוד בנפרד, כולל הסימון הכתום של השינויים), עם הודעת סיכום אחת בסוף.
+ * ברצף (לא במקביל) כי כל ייבוא קורא וכותב את אותם מפתחות (רשימת הממתינים והאישורים).
+ */
+let _importAllBusy = false;
+async function importAllFromBattalions(targetTableId) {
+  if (_importAllBusy) return;
+  const configs = SUB_TABLE_MAPS[targetTableId];
+  if (!configs || !document.getElementById(targetTableId)) return;
+  const full = _importFullRequested();   // נקרא מיד, לפני כל await
+  if (full && !confirm(_FULL_IMPORT_CONFIRM)) return;
+  _importAllBusy = true;
+  const btn = document.querySelector(`button.master-import-all-btn[data-target="${targetTableId}"]`);
+  const label = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'מייבא...'; }
+  const reqWeek = currentWeek, reqYear = currentYear;
+  try {
+    const imported = [], missing = [];
+    const total = { imported: 0, cleared: 0, kept: 0 };
+    for (const cfg of configs) {
+      if (reqWeek !== currentWeek || reqYear !== currentYear) return; // עברו שבוע באמצע - לא מערבבים
+      const r = await importFromSubTable(cfg.sourceTableId, targetTableId, cfg.targetStartCol, cfg.sourceCols, true, full);
+      (r === 'ok' ? imported : missing).push(CO_BN_NAMES[cfg.bn] || cfg.bn);
+      if (r === 'ok' && importFromSubTable.lastStats) Object.keys(total).forEach(k => { total[k] += importFromSubTable.lastStats[k] || 0; });
+    }
+    await saveCurrentWeek();
+    if (typeof updateGlobalExportButtonStatus === 'function') updateGlobalExportButtonStatus();
+    let msg = imported.length ? `יובאו נתונים מ-${imported.length} גדודים: ${imported.join(', ')}.` : 'אין נתונים מאושרים (לא בוצע ייצוא) באף גדוד לשבוע ' + reqWeek + '.';
+    if (imported.length && missing.length) msg += `\nאין נתונים מאושרים מ: ${missing.join(', ')}.`;
+    if (imported.length) msg += `\n${_importSummary(total, full)}`;
+    alert(msg);
+  } finally {
+    _importAllBusy = false;
+    if (btn) { btn.disabled = false; btn.textContent = label; }
+  }
+}
+
+/** "ייבא הכל" בעמוד המודיעין: מייבאת את טבלאות הדרישות של כל הגדודים לטבלאות המנהל, עם הודעת סיכום אחת. */
+async function importAllModiein() {
+  if (_importAllBusy) return;
+  const full = _importFullRequested();   // נקרא מיד, לפני כל await
+  if (full && !confirm(_FULL_IMPORT_CONFIRM)) return;
+  _importAllBusy = true;
+  const btn = document.querySelector('button.master-import-all-btn[data-target="modiein"]');
+  const label = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'מייבא...'; }
+  const reqWeek = currentWeek, reqYear = currentYear;
+  try {
+    const imported = [], missing = [];
+    const total = { imported: 0, cleared: 0, kept: 0 };
+    for (const [targetId, srcId] of Object.entries(MODIEIN_SOURCE_OF)) {
+      if (!document.getElementById(targetId)) continue;
+      if (reqWeek !== currentWeek || reqYear !== currentYear) return;
+      const desc = _coDesc(targetId);
+      const name = (desc && CO_BN_NAMES[desc.bn]) || targetId;
+      const r = await importDirectToTable(srcId, targetId, true, full);
+      (r === 'ok' ? imported : missing).push(name);
+      if (r === 'ok' && importDirectToTable.lastStats) Object.keys(total).forEach(k => { total[k] += importDirectToTable.lastStats[k] || 0; });
+    }
+    await saveCurrentWeek();
+    let msg = imported.length ? `יובאו נתונים מ-${imported.length} גדודים: ${imported.join(', ')}.` : 'אין נתונים מאושרים (לא בוצע שמירה לייבוא) באף גדוד לשבוע ' + reqWeek + '.';
+    if (imported.length && missing.length) msg += `\nאין נתונים מאושרים מ: ${missing.join(', ')}.`;
+    if (imported.length) msg += `\n${_importSummary(total, full)}`;
+    alert(msg);
+  } finally {
+    _importAllBusy = false;
+    if (btn) { btn.disabled = false; btn.textContent = label; }
+  }
 }
 
 /**
@@ -2542,25 +4008,53 @@ async function importFromSubTable(sourceTableId, targetTableId, targetStartCol, 
  * @param {string} sourceTableId - מזהה טבלת המקור
  * @param {string} targetTableId - מזהה טבלת היעד
  */
-async function importDirectToTable(sourceTableId, targetTableId) {
+async function importDirectToTable(sourceTableId, targetTableId, silent, full) {
+  if (full === undefined) full = _importFullRequested();   // נקרא מיד, לפני כל await
+  if (full && !silent && !confirm(_FULL_IMPORT_CONFIRM)) return 'cancel';
+  const releaseNav = _lockWeekNav();   // הייבוא קורא מהשרת ואז ממלא את הטבלה: אין מעבר שבוע באמצע
+  try { return await _importDirectToTableImpl(sourceTableId, targetTableId, silent, full); } finally { releaseNav(); }
+}
+async function _importDirectToTableImpl(sourceTableId, targetTableId, silent, full) {
+  // silent = מצב "ייבא הכל" (importAllModiein): בלי חלון הודעה לכל גדוד; מחזירה 'ok' / 'nodata' / 'fail'
   const target = document.getElementById(targetTableId);
-  if (!target) return;
+  if (!target) return 'fail';
   // מייבאים רק נתונים שהיחידה שמרה ופרסמה בפועל ("שמור ומוכן לייבוא") - לא טיוטה חיה שעדיין
   // לא אושרה על ידי היחידה (אפיון QA).
   const key = getStorageKey(sourceTableId, currentWeek, currentYear) + '_published';
   const data = await fetchTableData(key);
-  if (!data) { alert(`אין נתונים מאושרים (לא בוצע שמירה לייבוא) לשבוע ${currentWeek}`); return; }
+  if (!data) {
+    if (!silent) alert(`אין נתונים מאושרים (לא בוצע שמירה לייבוא) לשבוע ${currentWeek}`);
+    return 'nodata';
+  }
   
   // מספר השורות הנדרש נגזר מכל המפתחות (כולל פלוגות שנוספו), והשדות ממולאים לפי מפתח אחסון.
   const coDesc = _coDesc(targetTableId);
+  const stats = { imported: 0, cleared: 0, kept: 0 };
+  const twAck = tableWeeks[targetTableId] || { week: currentWeek, year: currentYear };
+  const ackKeyEarly = getAckStorageKey(targetTableId, twAck.week, twAck.year);
+  const ackEarly = (await fetchTableData(ackKeyEarly)) || _readLocalJson(ackKeyEarly) || {};
+  if (_readFailedStrict(ackKeyEarly) || _readFailedStrict(key)) { if (!silent) _warnReadFailed(); return 'fail'; }   // לא דורסים עריכות כשהאישורים לא נקראו
   if (coDesc) {
     const requiredRows = _coModieinRowsNeeded(coDesc, data, 2);
     while (target.tBodies[0].rows.length < requiredRows) { addNewRow(targetTableId, false); }
     _coKeyedInputs(target, coDesc).forEach(({ input, key }) => {
       const v = data[key];
-      if (v !== undefined && v !== null && String(v).trim() !== '') input.value = v;
+      const subVal = v !== undefined && v !== null ? String(v).trim() : '';
+      // ייבוא רגיל מביא רק מה שהיחידה שינתה מאז שהמנהל אישר את התא (אותם תאים כתומים); ייבוא מלא מביא הכל
+      const ackVal = ackEarly[`${sourceTableId}_${key}`];
+      if (!full && ackVal !== undefined && subVal === ackVal) {
+        if (subVal !== '' && input.value.trim() !== subVal) stats.kept++;
+        return;
+      }
+      if (subVal === '') {
+        if (!full && ackVal !== undefined && ackVal !== '') { input.value = ''; stats.cleared++; }   // היחידה רוקנה את התא
+        return;
+      }
+      input.value = v;
+      stats.imported++;
     });
   }
+  importDirectToTable.lastStats = stats;
 
   const tbody = target.tBodies[0];
   const lastRow = tbody.lastElementChild;
@@ -2570,7 +4064,21 @@ async function importDirectToTable(sourceTableId, targetTableId) {
   }
   saveCurrentWeek();
   if (tableConfigs[targetTableId]) recalcAll(targetTableId, tableConfigs[targetTableId]);
-  alert(`יובאו נתונים בהצלחה`);
+  // הייבוא מאשר את כל המצב הנוכחי שפורסם ביחידה - הסימון הכתום של טבלת המודיעין מתאפס
+  if (coDesc && MODIEIN_SOURCE_OF[targetTableId]) {
+    const tw = tableWeeks[targetTableId] || { week: currentWeek, year: currentYear };
+    const ackKey = getAckStorageKey(targetTableId, tw.week, tw.year);
+    const ackData = (await fetchTableData(ackKey)) || _readLocalJson(ackKey);
+    _coKeyedInputs(target, coDesc).forEach(({ key }) => {
+      const v = data[key];
+      ackData[`${sourceTableId}_${key}`] = (v !== undefined && v !== null) ? String(v).trim() : '';
+    });
+    Object.keys(data).forEach(k => { if (k.slice(0, 2) !== '__') ackData[`${sourceTableId}_${k}`] = String(data[k] === undefined || data[k] === null ? '' : data[k]).trim(); });
+    persist(ackKey, ackData);
+    checkModieinRequirementChanges(targetTableId);
+  }
+  if (!silent) alert(_importSummary(stats, full));
+  return 'ok';
 }
 
 const DEFAULT_KESHER_ROWS = [
@@ -2614,12 +4122,90 @@ function getRowsStorageKey(category, week, year) {
  * רק בפעולות מנהל נדירות), אז במקום להפוך אותה ל-async בכל מקום, שומרים אותה כמו שהיא
  * וממלאים לה מטמון טרי מהשרת ברקע - אותה גישה בדיוק כמו refreshSubTablePublishedCache.
  */
+let _rowKeysListCache = { at: 0, keys: null };
+
+/**
+ * שבוע בלי רשימת אמצעים משלו יורש את הקרובה לפניו (גם משנה קודמת). במכשיר שמעולם לא טען את השבועות הקודמים
+ * הרשימה הזו לא נמצאת במטמון המקומי - מביאים אותה מהשרת, אחרת השבוע היה מוצג לפי רשימת ברירת המחדל.
+ */
+async function _ensureInheritedRowList(category, week, year) {
+  const own = await fetchTableData(getRowsStorageKey(category, week, year));
+  if (Array.isArray(own) && own.length) return;
+  if (typeof DataService === 'undefined' || typeof DataService.listRemoteKeys !== 'function') return;
+  if (Date.now() - _rowKeysListCache.at > 60000) _rowKeysListCache = { at: Date.now(), keys: await DataService.listRemoteKeys() };
+  const keys = _rowKeysListCache.keys;
+  if (!keys) return;
+  const re = new RegExp('^rowList_' + category + '_week(\\d+)_year(\\d{4})$');
+  const here = year * 100 + week;
+  let best = null;
+  keys.forEach(k => {
+    const m = re.exec(k);
+    if (!m) return;
+    const ord = (+m[2]) * 100 + (+m[1]);
+    if (ord < here && (!best || ord > best.ord)) best = { key: k, ord };
+  });
+  if (best) await fetchTableData(best.key);
+}
+
 async function refreshRowListsCache() {
   if (typeof fetchTableData !== 'function') return;
   await Promise.all([
-    fetchTableData(getRowsStorageKey('kesher', currentWeek, currentYear)),
-    fetchTableData(getRowsStorageKey('optic', currentWeek, currentYear))
+    _ensureInheritedRowList('kesher', currentWeek, currentYear),
+    _ensureInheritedRowList('optic', currentWeek, currentYear),
+    fetchTableData(ROW_ORDER_KEY)
   ]);
+}
+
+/* =========================================================
+   סדר התצוגה של האמצעים (שורות קשר/אופטיקה)
+   ---------------------------------------------------------
+   הזזת אמצעי משנה רק את הסדר שבו השורות מוצגות - הנתונים עצמם (מפתחות לפי "מספר שורת האחסון" =
+   המקום ברשימת האמצעים של השבוע) לא זזים ולא נכתבים מחדש. לכן ההזזה מיידית, והערכים, הסימונים
+   הכתומים, ההפצה והייבוא לא יכולים "לעבור" לשורה אחרת.
+   קובץ אחד (ROW_ORDER_KEY): { kesher: [{w, y, names}], optic: [...] } - "מהשבוע הזה והלאה" הסדר הוא names
+   (שמות אמצעים; שם כפול מובחן במספר מופע). אמצעי שלא מופיע ברשימה (נוסף אחר כך) מוצג בסוף.
+   שורת נושא השבוע (ראשונה) ושורת "הערות משיכה\זיכוי" (אחרונה בקשר) קבועות.
+========================================================= */
+const ROW_ORDER_KEY = 'rowDisplayOrder';
+
+function _rowNameKeys(list) {
+  const seen = {};
+  return list.map(name => { const n = String(name); seen[n] = (seen[n] || 0) + 1; return n + '#' + seen[n]; });
+}
+
+function _readRowOrderFile() {
+  try {
+    const v = JSON.parse(localStorage.getItem(ROW_ORDER_KEY) || 'null');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch (e) { return {}; }
+}
+
+function _rowOrderEntries(file, category) {
+  return (Array.isArray(file[category]) ? file[category] : [])
+    .filter(e => e && Number.isInteger(e.w) && Number.isInteger(e.y) && Array.isArray(e.names))
+    .sort((a, b) => (a.y * 100 + a.w) - (b.y * 100 + b.w));
+}
+
+/** סדר התצוגה לשבוע נתון: מערך של מספרי שורות אחסון (אינדקסים ב-list) בסדר שבו מוצגים. */
+function _rowDisplayOrder(category, week, year, list) {
+  const identity = list.map((_, i) => i);
+  let entry = null;
+  _rowOrderEntries(_readRowOrderFile(), category).forEach(e => { if (e.y * 100 + e.w <= year * 100 + week) entry = e; });
+  if (!entry || list.length < 3) return identity;
+  const keys = _rowNameKeys(list);
+  const rank = new Map(entry.names.map((k, i) => [k, i]));
+  const last = list.length - 1;
+  const fixedLast = (category === 'kesher' && list[last] === "הערות משיכה\\זיכוי") ? last : -1;
+  const middle = identity.filter(i => i !== 0 && i !== fixedLast);
+  const known = middle.filter(i => rank.has(keys[i])).sort((a, b) => rank.get(keys[a]) - rank.get(keys[b]));
+  const unknown = middle.filter(i => !rank.has(keys[i]));
+  return [0].concat(known, unknown, fixedLast >= 0 ? [fixedLast] : []);
+}
+
+/** מספר שורת האחסון של שורת טבלה: data-rowindex כשיש (טבלאות קשר/אופטיקה, שסדר התצוגה שלהן יכול להיות שונה), אחרת המיקום. */
+function _trStorageRow(tr, domIndex) {
+  const v = tr && tr.dataset ? tr.dataset.rowindex : undefined;
+  return v === undefined || v === '' ? domIndex : Number(v);
 }
 
 function getRowsForWeek(category, week, year) {
@@ -2640,10 +4226,8 @@ function getRowsForWeek(category, week, year) {
   if (week > 1) {
     return getRowsForWeek(category, week - 1, year);
   } else if (year > new Date().getFullYear() - 2) {
-    const prevYearKey = getRowsStorageKey(category, getWeeksInYear(year - 1), year - 1);
-    if (localStorage.getItem(prevYearKey) !== null) {
-      return getRowsForWeek(category, getWeeksInYear(year - 1), year - 1);
-    }
+    // גם כשבשבוע האחרון של השנה הקודמת אין רשימה משלו - ממשיכים אחורה עד הרשימה הקרובה ביותר
+    return getRowsForWeek(category, getWeeksInYear(year - 1), year - 1);
   }
 
   return category === 'kesher' ? [...DEFAULT_KESHER_ROWS] : [...DEFAULT_OPTIC_ROWS];
@@ -2735,7 +4319,9 @@ const CO_DESCS = (function () {
       { bn: 'hirg', d0: 10, n: 6, sum: [16, 17, 18] },
       { bn: 'pikud', d0: 19, n: 7, sum: [26, 27, 28] },
       { bn: 'tazam', d0: 29, n: 8, sum: [37, 38, 39] },
-      { bn: 'bahalag', d0: 40, n: 1, sum: [41, 42, 43] }
+      // במפח"ט אין עמודות סה"כ (דרישה/וויסות/עודף) - אינדקסי הנתונים 41-43 נשארים לא בשימוש כדי שמפתחות האחסון של
+      // שאר העמודות (כולל סה"כ כללי, 44-47) לא יזוזו; העמודה היחידה (המפח"ט עצמו) עדיין נספרת בסה"כ הכללי.
+      { bn: 'bahalag', d0: 40, n: 1 }
     ],
     tot: [44, 45, 46, 47], totRoles: ['tu', 'fail', 'treg', 'exc']
   };
@@ -2775,7 +4361,7 @@ function _coWeekLabel(wk) { return `שבוע ${wk.w} (${wk.y})`; }
 
 /* ---------- ספר הפלוגות (נשמר ב-SharePoint כקובץ אחד: companyRoster.txt) ---------- */
 
-function _coEmptyRoster() { return { seq: 0, added: [], removedBase: [] }; }
+function _coEmptyRoster() { return { seq: 0, added: [], removedBase: [], orders: [] }; }
 
 function _coValidWk(x) {
   return !!x && Number.isInteger(+x.w) && Number.isInteger(+x.y) && +x.w >= 1 && +x.w <= 60 && +x.y >= 2000 && +x.y <= 2200;
@@ -2803,7 +4389,29 @@ function _coNormalizeRoster(r) {
     if (b.to && _coOrd(+b.to.w, +b.to.y) < _coOrd(+b.from.w, +b.from.y)) return;
     out.removedBase.push({ bn: b.bn, j: +b.j, from: { w: +b.from.w, y: +b.from.y }, to: b.to ? { w: +b.to.w, y: +b.to.y } : null });
   });
+  // סדר הפלוגות בגדוד (הזזת פלוגה ימינה/שמאלה): כל רשומה תקפה מהשבוע שלה ואילך עד הרשומה הבאה.
+  // seq = רשימת מפתחות פלוגה לפי הסדר: b<אינדקס עמודה בקשר/אופטיקה> לפלוגה מקורית, x<מזהה> לפלוגה שנוספה.
+  (Array.isArray(r.orders) ? r.orders : []).forEach(o => {
+    if (!o || !CO_BN_NAMES[o.bn] || !_coValidWk(o.from) || !Array.isArray(o.seq)) return;
+    const seen = new Set();
+    const seq = [];
+    o.seq.forEach(k => {
+      k = String(k);
+      if (/^(b|x)\d+$/.test(k) && !seen.has(k)) { seen.add(k); seq.push(k); }
+    });
+    out.orders.push({ bn: o.bn, from: { w: +o.from.w, y: +o.from.y }, seq });
+  });
   return out;
+}
+
+/** סדר הפלוגות התקף לגדוד בשבוע שמפתחו ord: הרשומה האחרונה שהתחילה בשבוע זה או לפניו (או null = ברירת מחדל). */
+function _coOrderAt(roster, bn, ord) {
+  let best = null, bestOrd = -1;
+  roster.orders.forEach(o => {
+    const f = _coOrd(o.from.w, o.from.y);
+    if (o.bn === bn && f <= ord && f >= bestOrd) { best = o; bestOrd = f; }
+  });
+  return best ? best.seq : null;
 }
 
 /** האם פלוגה מקורית (גדוד bn, עמודה j) מוסתרת בשבוע שמפתחו ord - לפי טווחי ההסרה בספר. */
@@ -2871,16 +4479,7 @@ function getCompanyLayout(week, year) {
   const roster = getCompanyRoster();
   const ck = week + '_' + year;
   if (_coLayoutCache[ck]) return _coLayoutCache[ck];
-  const ord = _coOrd(week, year);
-  const out = {};
-  CO_BN_ORDER.forEach(bn => { out[bn] = { extras: [], hidden: new Set() }; });
-  roster.added.forEach(c => {
-    const toOrd = c.to ? _coOrd(c.to.w, c.to.y) : Infinity;
-    if (ord >= _coOrd(c.from.w, c.from.y) && ord <= toOrd) out[c.bn].extras.push({ id: c.id, name: c.name });
-  });
-  roster.removedBase.forEach(b => {
-    if (_coIsHiddenAt(roster, b.bn, b.j, ord)) out[b.bn].hidden.add(b.j);
-  });
+  const out = _coLayoutFromRoster(roster, week, year);
   _coLayoutCache[ck] = out;
   return out;
 }
@@ -2903,13 +4502,22 @@ function _coBuildPlan(desc, layout) {
   segList.forEach(seg => {
     const L = layout[seg.bn];
     const hq = CO_BASE[seg.bn].hq;
-    const items = [];
+    const fixed = [];   // עמודות מפקדה - תמיד ראשונות ולא ניתנות להזזה
+    let movable = [];
     for (let j = 0; j < seg.n; j++) {
       const jk = desc.cat === 'modiein' ? j + hq : j; // hidden מאונדקס לפי עמודות קשר/אופטיקה
       if (L.hidden.has(jk)) continue;
-      items.push({ t: 'co', bn: seg.bn, x: false, j, d: seg.d0 + j });
+      const it = { t: 'co', bn: seg.bn, x: false, j, d: seg.d0 + j, ok: 'b' + jk };
+      if (jk < hq) fixed.push(it); else { it.mv = true; movable.push(it); }
     }
-    L.extras.forEach(e => items.push({ t: 'co', bn: seg.bn, x: true, id: e.id, name: e.name }));
+    L.extras.forEach(e => movable.push({ t: 'co', bn: seg.bn, x: true, id: e.id, name: e.name, ok: 'x' + e.id, mv: true }));
+    // סדר מותאם (הזזת פלוגות): לפי הרשימה השמורה; פלוגה שלא ברשימה (למשל נוספה/שוחזרה אחרי) - בסוף, לפי הסדר הרגיל
+    if (L.order && L.order.length) {
+      const rank = new Map(L.order.map((k, i) => [k, i]));
+      movable = movable.map((it, i) => ({ it, i, r: rank.has(it.ok) ? rank.get(it.ok) : Infinity }))
+        .sort((a, b) => (a.r === b.r ? a.i - b.i : a.r - b.r)).map(o => o.it);
+    }
+    const items = fixed.concat(movable);
     if (items.length) items[items.length - 1].sep = true;
     items.forEach(it => cols.push(it));
     if (desc.hasSum && seg.sum) {
@@ -2925,7 +4533,8 @@ function _coBuildPlan(desc, layout) {
   const bns = desc.kind === 'master' ? CO_BN_ORDER : [desc.bn];
   const sig = bns.map(bn => {
     const L = layout[bn];
-    return bn + ':' + L.extras.map(e => e.id + '=' + e.name).join(',') + '/' + Array.from(L.hidden).sort((a, b) => a - b).join(',');
+    const ordSig = cols.filter(c => c.t === 'co' && c.bn === bn).map(c => c.ok).join('>');
+    return bn + ':' + L.extras.map(e => e.id + '=' + e.name).join(',') + '/' + Array.from(L.hidden).sort((a, b) => a - b).join(',') + '@' + ordSig;
   }).join('|');
   return { cols, sig };
 }
@@ -2940,7 +4549,8 @@ function _coCellClasses(item) {
 }
 
 function _coCellRole(item) { return item.t === 'co' ? 'co' : item.role; }
-function _coItemCk(item) { return item.t === 'co' ? (item.x ? 'x' + item.id : 'b' + item.j) : ''; }
+/** מזהה הפלוגה של עמודה - זהה בקשר, באופטיקה ובמודיעין (b<אינדקס קשר> / x<מזהה פלוגה שנוספה>) */
+function _coItemCk(item) { return item.t === 'co' ? item.ok : ''; }
 
 /** HTML של תא נתונים אחד (קלט רגיל, או textarea בשורות נושא שבוע/הערות). */
 function _coCellHtml(item, textarea) {
@@ -2971,7 +4581,8 @@ function _coKeyedInputs(table, desc) {
   const out = [];
   const tbody = table.tBodies[0];
   if (!tbody) return out;
-  Array.from(tbody.rows).forEach((tr, r) => {
+  Array.from(tbody.rows).forEach((tr, domIndex) => {
+    const r = _trStorageRow(tr, domIndex);
     tr.querySelectorAll('.cell-input').forEach(input => out.push({ input, key: _coKeyFor(desc, input, r), r }));
   });
   return out;
@@ -3032,6 +4643,7 @@ function _coRebuildHead(table, desc, plan) {
   segList.forEach(seg => { protoByBn[seg.bn] = P.r1[1 + seg.d0]; });
 
   const decorate = (th, item) => {
+    if (item.t === 'co') th.dataset.ck = _coItemCk(item); else delete th.dataset.ck;
     th.classList.add('co-th');
     if (item.bn) th.classList.add('co-bn-' + item.bn);
     if (item.t === 'co') th.classList.add('co-c');
@@ -3041,6 +4653,20 @@ function _coRebuildHead(table, desc, plan) {
     return th;
   };
 
+  // כפתורי הזזת פלוגה (רק בטבלת מנהל, רק למנהל; מוצגים רק במצב "ערוך") - לא נוגעים בטקסט הכותרת
+  const mvByBn = {};
+  plan.cols.forEach(c => { if (c.t === 'co' && c.mv) (mvByBn[c.bn] = mvByBn[c.bn] || []).push(c); });
+  const withMoveButtons = (th, item) => {
+    if (desc.kind !== 'master' || item.t !== 'co' || !item.mv || !_coIsAdmin()) return th;
+    const list = mvByBn[item.bn] || [];
+    const first = list[0] === item, last = list[list.length - 1] === item;
+    th.insertAdjacentHTML('beforeend',
+      `<span class="co-mv-wrap" dir="ltr">`
+      + `<button type="button" class="co-mv co-mv-l"${last ? ' disabled' : ''} title="הזז שמאלה (משבוע זה ואילך)" onclick="moveCompany('${item.bn}','${item.ok}',1)"></button>`
+      + `<button type="button" class="co-mv co-mv-r"${first ? ' disabled' : ''} title="הזז ימינה (משבוע זה ואילך)" onclick="moveCompany('${item.bn}','${item.ok}',-1)"></button>`
+      + `</span>`);
+    return th;
+  };
   const nameThs = plan.cols.map(item => {
     let th;
     if (item.t === 'co' && item.x) {
@@ -3050,7 +4676,7 @@ function _coRebuildHead(table, desc, plan) {
     } else {
       th = P.r1[1 + item.d].cloneNode(true);
     }
-    return decorate(th, item);
+    return withMoveButtons(decorate(th, item), item);
   });
   nameRow.replaceChildren(nameRow.cells[0], ...nameThs);
 
@@ -3065,9 +4691,13 @@ function _coRebuildHead(table, desc, plan) {
       head.classList.add('co-bh', 'co-bn-' + seg.bn);
       heads.push(head);
       if (desc.hasSum) {
-        const sumHead = P.r0[idx++].cloneNode(true);
-        sumHead.classList.add('co-sep'); // סוף קבוצת הגדוד - קו הפרדה מודגש
-        heads.push(sumHead);
+        const sumHead = P.r0[idx++].cloneNode(true);   // (גם אם לגדוד אין עמודות סה"כ - כותרת הקבוצה ב-HTML המקורי נצרכת)
+        if (seg.sum) {
+          sumHead.classList.add('co-sep'); // סוף קבוצת הגדוד - קו הפרדה מודגש
+          heads.push(sumHead);
+        } else {
+          head.classList.add('co-sep');
+        }
       } else {
         head.classList.add('co-sep');
       }
@@ -3187,7 +4817,7 @@ function _coAddWeeks(wk, k) {
 function _coLayoutFromRoster(roster, week, year) {
   const ord = _coOrd(week, year);
   const out = {};
-  CO_BN_ORDER.forEach(bn => { out[bn] = { extras: [], hidden: new Set() }; });
+  CO_BN_ORDER.forEach(bn => { out[bn] = { extras: [], hidden: new Set(), order: _coOrderAt(roster, bn, ord) }; });
   roster.added.forEach(c => {
     const toOrd = c.to ? _coOrd(c.to.w, c.to.y) : Infinity;
     if (ord >= _coOrd(c.from.w, c.from.y) && ord <= toOrd) out[c.bn].extras.push({ id: c.id, name: c.name });
@@ -3240,9 +4870,93 @@ async function _coLocked(fn, ...args) {
   try { return await fn(...args); } finally { _coBusy = false; }
 }
 function _coApplyAdd(spec) { return _coLocked(_coApplyAddImpl, spec); }
+function moveCompany(bn, ck, step) { return _coLocked(_coMoveCompanyImpl, bn, ck, step); }
 function _coApplyRemove(spec) { return _coLocked(_coApplyRemoveImpl, spec); }
 function _coApplyEdit(id, spec) { return _coLocked(_coApplyEditImpl, id, spec); }
 function _coApplyRestore(bn, j, wk) { return _coLocked(_coApplyRestoreImpl, bn, j, wk); }
+
+/* --- הזזת פלוגה (ימינה/שמאלה בתוך הגדוד) --- */
+
+/** מפתחות הפלוגות הניתנות להזזה (בלי מפקדה) של גדוד לפי הסדר שלהן בשבוע של הפריסה הנתונה. */
+function _coMovableKeys(layout, bn) {
+  const plan = _coBuildPlan(CO_DESCS.keshertable, layout);
+  return plan.cols.filter(c => c.t === 'co' && c.bn === bn && c.mv).map(c => c.ok);
+}
+
+function _coNameOfKey(roster, bn, ck) {
+  if (ck[0] === 'x') {
+    const c = roster.added.find(a => a.id === ck.slice(1));
+    return c ? c.name : ck;
+  }
+  const n = CO_BASE[bn].kesher[+ck.slice(1)];
+  return n || ck;
+}
+
+/**
+ * מזיזה פלוגה צעד אחד (step=-1 ימינה / +1 שמאלה בתצוגה) בתוך הגדוד, מהשבוע הנצפה ואילך.
+ * הנתונים נשמרים במפתחות קבועים של הפלוגה (לא לפי מיקום), ולכן מספיק לשנות את סדר העמודות:
+ * הסדר נשמר בספר הפלוגות (סדר תקף מהשבוע שנקבע ועד שינוי הסדר הבא) ומשפיע על טבלת המנהל,
+ * על טבלאות הדרישות של הגדוד ועל טבלאות ההקצאות שלו (קשר/אופטיקה/מודיעין) - בכל השבועות מהשבוע הזה
+ * ואילך; שבועות קודמים נשארים בסדר שהיה. שינוי סדר שכבר נקבע לשבועות מאוחרים יותר מתעדכן אף הוא
+ * (אותן שתי פלוגות מתחלפות), כדי שההזזה תחול גם עליהם.
+ */
+async function _coMoveCompanyImpl(bn, ck, step) {
+  if (!_coIsAdmin()) { alert('הזזת פלוגה זמינה למנהל בלבד.'); return; }
+  try {
+    const wk = { w: currentWeek, y: currentYear };
+    const ord = _coOrd(wk.w, wk.y);
+    await saveCurrentWeek();
+    const roster = await _coReadRosterStrict();
+    if (!roster) return;
+    const keys = _coMovableKeys(_coLayoutFromRoster(roster, wk.w, wk.y), bn);
+    const i = keys.indexOf(ck), j = i + step;
+    if (i < 0 || j < 0 || j >= keys.length) return;
+    const other = keys[j];
+    [keys[i], keys[j]] = [keys[j], keys[i]];
+
+    // רשומות סדר מאוחרות יותר של אותו גדוד: אותן שתי פלוגות מתחלפות גם שם
+    roster.orders.forEach(o => {
+      if (o.bn !== bn || _coOrd(o.from.w, o.from.y) <= ord) return;
+      const a = o.seq.indexOf(ck), b = o.seq.indexOf(other);
+      // מחליפים רק אם שם הסדר ביניהן היה כמו לפני ההזזה; אם מנהל כבר קבע שם את הסדר החדש - לא הופכים אותו בחזרה
+      if (a >= 0 && b >= 0 && (a < b) === (i < j)) { o.seq[a] = other; o.seq[b] = ck; }
+    });
+    // רשומה קיימת שמתחילה בדיוק בשבוע הזה מוחלפת; אחרת נוספת רשומה חדשה מהשבוע הזה ואילך
+    roster.orders = roster.orders.filter(o => !(o.bn === bn && _coOrd(o.from.w, o.from.y) === ord));
+    roster.orders.push({ bn, from: wk, seq: keys });
+
+    // השמירה לשרת יוצאת מיד (מקומית כבר נשמר) אבל לא ממתינים לה: המסך מתעדכן מיד, ופעולת הזזה נוספת לא
+    // נחסמת. קריאה של ספר הפלוגות בינתיים מחזירה את הערך החדש (DataService._inflight).
+    const savePromise = _coSaveRoster(roster);
+    await updateUIForWeek();
+    if (typeof resetUndoHistory === 'function') resetUndoHistory();
+    if (typeof addNotification === 'function') {
+      addNotification(`↔️ המנהל הזיז את הפלוגה "${_coNameOfKey(roster, bn, ck)}" ב${CO_BN_NAMES[bn]} (מ${_coWeekLabel(wk)} ואילך)`, 'distribute');
+    }
+    Promise.resolve(savePromise).then(ok => {
+      if (!ok) alert('שים לב: השמירה בשרת עדיין לא הושלמה - השינוי נשמר מקומית וייסנכרן אוטומטית כשהחיבור יחזור.');
+    }).catch(err => {
+      console.error('roster save failed', err);
+      alert('שמירת סדר הפלוגות בשרת נכשלה - השינוי נשמר מקומית וייסנכרן אוטומטית כשהחיבור יחזור.');
+    });
+  } catch (err) {
+    console.error('move company failed', err);
+    alert('הזזת הפלוגה נכשלה. נסה שוב.');
+  }
+}
+
+/**
+ * קוראת את ספר הפלוגות לפני שינוי שלו. אם הקריאה מהשרת נכשלה (שגיאה/זמן קצוב) לא ממשיכים: אחרת הספר המקומי הישן או
+ * ספר ריק היה נשמר בשרת במקום הספר האמיתי, וכל הפלוגות שנוספו, ההסרות והסדר היו אובדים.
+ */
+async function _coReadRosterStrict() {
+  const raw = await fetchTableData(COMPANY_ROSTER_KEY);
+  if (typeof DataService !== 'undefined' && DataService.readFailed && DataService.readFailed(COMPANY_ROSTER_KEY)) {
+    alert('לא ניתן היה לקרוא את רשימת הפלוגות מהשרת, ולכן הפעולה בוטלה ושום דבר לא שונה. בדוק את החיבור ונסה שוב.');
+    return null;
+  }
+  return _coNormalizeRoster(raw);
+}
 
 /* --- הוספה --- */
 let _coAddState = null;
@@ -3360,7 +5074,8 @@ async function _coApplyAddImpl(spec) {
     if (!spec.name) { alert('יש להזין שם לפלוגה.'); return; }
     // שומרים קודם את מה שמוצג כרגע (לפי המבנה הנוכחי), ורק אחר כך משנים את המבנה
     await saveCurrentWeek();
-    const roster = _coNormalizeRoster(await fetchTableData(COMPANY_ROSTER_KEY));
+    const roster = await _coReadRosterStrict();
+    if (!roster) return;
 
     // אין להוסיף פלוגה בשם זהה לפלוגה קיימת בגדוד באותה תקופה
     const key = _coNameKey(spec.name);
@@ -3516,7 +5231,8 @@ async function _coApplyEditImpl(id, spec) {
     spec = { ...spec, name: _coNameKey(spec.name).slice(0, 30) };
     if (!spec.name) { alert('יש להזין שם לפלוגה.'); return; }
     await saveCurrentWeek();
-    const roster = _coNormalizeRoster(await fetchTableData(COMPANY_ROSTER_KEY));
+    const roster = await _coReadRosterStrict();
+    if (!roster) return;
     const c = roster.added.find(x => x.id === String(id));
     if (!c) { alert('הפלוגה כבר לא קיימת.'); _coCloseModal(); await updateUIForWeek(); return; }
     const key = _coNameKey(spec.name);
@@ -3595,7 +5311,8 @@ function _coRestoreConfirm(bn, j) {
 async function _coApplyRestoreImpl(bn, j, wk) {
   try {
     await saveCurrentWeek();
-    const roster = _coNormalizeRoster(await fetchTableData(COMPANY_ROSTER_KEY));
+    const roster = await _coReadRosterStrict();
+    if (!roster) return;
     const ord = _coOrd(wk.w, wk.y);
     const next = [];
     roster.removedBase.forEach(b => {
@@ -3682,9 +5399,10 @@ function _coRemoveAsk(idx) {
 
 async function _coApplyRemoveImpl(spec) {
   try {
-    await saveCurrentWeek();
-    const roster = _coNormalizeRoster(await fetchTableData(COMPANY_ROSTER_KEY));
     const wk = { w: currentWeek, y: currentYear };
+    await saveCurrentWeek();
+    const roster = await _coReadRosterStrict();
+    if (!roster) return;
     const ord = _coOrd(wk.w, wk.y);
     // ההסרה חלה מהשבוע *שאחרי* השבוע הנצפה: בשבוע הנצפה ובשבועות קודמים הפלוגה והנתונים שלה נשארים.
     const nextWk = _coAddWeeks(wk, 1);
@@ -3831,9 +5549,20 @@ function renderDynamicTableStructure(tableId, week, year) {
   // מבנה העמודות (פלוגות שנוספו / הוסרו) חלק מהחתימה - שינוי בו בונה מחדש גם את הכותרת וגם הגוף.
   const coDesc = _coDesc(tableId);
   const coPlan = coDesc ? _coBuildPlan(coDesc, getCompanyLayout(week, year)) : null;
-  const rowsSignature = JSON.stringify(rowsList) + (coPlan ? '#' + coPlan.sig : '');
-  if (tbody.dataset.rowsSignature === rowsSignature) return;
+  const displayOrder = _rowDisplayOrder(category, week, year, rowsList);
+  const rowsSignature = _rowStructureSignature(rowsList, coPlan);
+  if (tbody.dataset.rowsSignature === rowsSignature) {
+    // אותם אמצעים - אם רק סדר התצוגה השתנה (הזזה, למשל ממכשיר אחר) מזיזים את השורות עצמן, עם הערכים והסימונים שבהן
+    if (_applyRowOrderToTable(table, displayOrder) && typeof resetUndoHistory === 'function') resetUndoHistory();
+    return;
+  }
   tbody.dataset.rowsSignature = rowsSignature;
+
+  // הרשימה שממנה המסך נבנה: לפיה יודעים איזה אמצעי כתוב בכל שורה, גם אם הרשימה השתנתה מאז ממחשב אחר
+  tbody._rowNames = rowsList.slice();
+  tbody._lastSaveAt = 0;
+  tbody._healedFor = '';
+  tbody._staleNoted = false;
 
   if (coPlan) {
     table._coPlan = coPlan;
@@ -3847,7 +5576,8 @@ function renderDynamicTableStructure(tableId, week, year) {
 
   const isMasterTable = (tableId === 'keshertable' || tableId === 'optictable');
 
-  rowsList.forEach((rowName, rowIndex) => {
+  displayOrder.forEach(rowIndex => {
+    const rowName = rowsList[rowIndex];
     const isTopicRow = (rowIndex === 0);
     // שורת "הערות משיכה\זיכוי" בקשר היא שורה קבועה (תמיד אחרונה) - אסור שתהיה ניתנת למחיקה או לגרירה
     // (ראו גם ההגנה הזהה ב-deleteRowItem ואי-הוספת מחלקת reorderable-row).
@@ -3856,7 +5586,7 @@ function renderDynamicTableStructure(tableId, week, year) {
 
     let deleteBtnHtml = '';
     if (rowIndex > 0 && isMasterTable && !isSpecialNoteRow) {
-      deleteBtnHtml = `<button type="button" class="row-delete-icon" onclick="deleteRowItem('${category}', ${rowIndex})" title="מחק אמצעי משבוע זה והלאה">✕</button>`;
+      deleteBtnHtml = `<button type="button" class="row-delete-icon" onclick="deleteRowItem('${category}', ${rowIndex}, this)" title="מחק אמצעי משבוע זה והלאה">✕</button>`;
     }
     const rowClasses = [];
     if (isTopicRow) rowClasses.push('topic-row');
@@ -3903,6 +5633,104 @@ function renderDynamicTableStructure(tableId, week, year) {
   }
 }
 
+/* ---------- מסך שנבנה לפני שאמצעי נוסף/נמחק ממחשב אחר ---------- */
+function _rowTableInfo(tableId) {
+  const k = KESHER_TABLE_LIST.find(t => t.id === tableId);
+  if (k) return { cat: 'kesher', cols: k.dataCols };
+  const o = OPTIC_TABLE_LIST.find(t => t.id === tableId);
+  return o ? { cat: 'optic', cols: o.dataCols } : null;
+}
+
+/** אם רשימת האמצעים השתנתה מאז שהטבלה נבנתה - {built, now, cols}; אחרת null. */
+function _staleScreenRows(tableId, table, tw) {
+  const info = _rowTableInfo(tableId);
+  const built = info && table.tBodies[0] && table.tBodies[0]._rowNames;
+  if (!built) return null;
+  // רק כשיש לשבוע רשימה שמורה משלו (הוספה/מחיקה תמיד כותבות אותה) - לא על סמך ירושה שתלויה במה שבמטמון
+  if (localStorage.getItem(getRowsStorageKey(info.cat, tw.week, tw.year)) === null) return null;
+  const now = getRowsForWeek(info.cat, tw.week, tw.year);
+  return JSON.stringify(now) === JSON.stringify(built) ? null : { built, now, cols: info.cols };
+}
+
+/** ממפה ערכי מסך (לפי מספרי השורות הישנים) לרשימה העדכנית לפי שם האמצעי; ערכים של אמצעי שנמחק נזרקים. */
+function _alignScreenData(data, stale) {
+  const builtKeys = _rowNameKeys(stale.built), nowKeys = _rowNameKeys(stale.now);
+  const mapRow = (r) => {
+    const i = builtKeys[r] === undefined ? -1 : nowKeys.indexOf(builtKeys[r]);
+    return i < 0 ? null : i;
+  };
+  const out = {};
+  Object.keys(data).forEach(k => {
+    const px = _coParseExtraKey(k);
+    if (px) { const nr = mapRow(px.r); if (nr !== null) out['x' + px.id + '_' + nr] = data[k]; return; }
+    const idx = Number(k);
+    const nr = mapRow(Math.floor(idx / stale.cols));
+    if (nr !== null) out[nr * stale.cols + (idx % stale.cols)] = data[k];
+  });
+  return out;
+}
+
+function _noteStaleScreen(table, stale) {
+  const tbody = table.tBodies[0];
+  tbody._healedFor = JSON.stringify(stale.now);
+  if (!tbody._staleNoted) {
+    tbody._staleNoted = true;
+    _flashNavNotice('רשימת האמצעים עודכנה ממחשב אחר. הערכים נשמרים על האמצעים הנכונים, והטבלה תתרענן כשתצא מהתא.');
+  }
+}
+
+let _rowVerifyTimer = null;
+function _verifyRowListsSoon() {
+  if (_rowVerifyTimer) return;
+  _rowVerifyTimer = setTimeout(async () => {
+    _rowVerifyTimer = null;
+    try { await refreshRowListsCache(); } catch (e) { return; }
+    // נשמר לאחרונה משהו ממסך שהתברר כמיושן - שומרים שוב, הפעם ממופה לרשימה העדכנית
+    const needsFix = KESHER_TABLE_LIST.concat(OPTIC_TABLE_LIST).some(t => {
+      const table = document.getElementById(t.id);
+      const tbody = table && table.tBodies[0];
+      if (!tbody || !tbody._lastSaveAt || Date.now() - tbody._lastSaveAt > 20000) return false;
+      const st = _staleScreenRows(t.id, table, tableWeeks[t.id] || { week: currentWeek, year: currentYear });
+      return !!st && tbody._healedFor !== JSON.stringify(st.now);
+    });
+    if (needsFix) saveCurrentWeek();
+  }, 1500);
+}
+
+// חוזרים להקליד אחרי זמן (או חוזרים ללשונית): בודקים מיד אם רשימת האמצעים השתנתה, בלי לחכות לרענון הבא
+let _lastRowListCheck = 0;
+function _checkRowListsNow() {
+  if (Date.now() - _lastRowListCheck < 2000) return;
+  _lastRowListCheck = Date.now();
+  if (typeof refreshRowListsCache === 'function') refreshRowListsCache().catch(() => {});
+}
+document.addEventListener('focusin', (e) => {
+  const t = e.target;
+  if (!t || !t.classList || !t.classList.contains('cell-input')) return;
+  const table = t.closest('table');
+  if (table && _rowTableInfo(table.id)) _checkRowListsNow();
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && document.querySelector('#keshertable, #optictable, #esukkeshertable, #kkeshertable, #pkeshertable, #tkeshertable, #bkeshertable')) _checkRowListsNow();
+});
+
+function _rowStructureSignature(rowsList, coPlan) {
+  return JSON.stringify(rowsList) + (coPlan ? '#' + coPlan.sig : '');
+}
+
+/** מסדרת את שורות הטבלה לפי סדר התצוגה (מזיזה את ה-tr עצמם). מחזירה true אם משהו זז. */
+function _applyRowOrderToTable(table, order) {
+  const tbody = table.tBodies[0];
+  if (!tbody) return false;
+  const byIndex = new Map();
+  Array.from(tbody.rows).forEach(tr => { if (tr.dataset.rowindex !== undefined) byIndex.set(Number(tr.dataset.rowindex), tr); });
+  const wanted = order.map(i => byIndex.get(i)).filter(Boolean);
+  const current = Array.from(tbody.rows).filter(tr => tr.dataset.rowindex !== undefined);
+  if (wanted.length !== current.length || wanted.every((tr, i) => tr === current[i])) return false;
+  wanted.forEach(tr => tbody.appendChild(tr));
+  return true;
+}
+
 /* ================================
    גרירת שורות בטבלת המנהל (אפיון 1.6)
    שינוי סדר האמצעים; ממופה מחדש בנתונים ומשתקף בטבלאות הפלוגות.
@@ -3914,6 +5742,8 @@ function initRowDragForMasterTable(table, category) {
 
   tbody.querySelectorAll('.row-drag-handle').forEach(handle => {
     handle.addEventListener('dragstart', (e) => {
+      // גרירת שורות רק במצב "ערוך" - מחוץ אליו אפשר רק לסמן משבצות
+      if (!document.body.classList.contains('master-edit-mode')) { e.preventDefault(); return; }
       const tr = handle.closest('tr');
       dragSrcIndex = parseInt(tr.dataset.rowindex);
       tr.classList.add('row-dragging');
@@ -3921,12 +5751,15 @@ function initRowDragForMasterTable(table, category) {
       try { e.dataTransfer.setData('text/plain', String(dragSrcIndex)); } catch (err) {}
     });
     handle.addEventListener('dragend', () => {
+      // איפוס מקור הגרירה: בלעדיו גרירה אחרת (טקסט מסומן וכו') שנזרקה אחר כך על שורה הייתה מזיזה את האמצעי הקודם
+      dragSrcIndex = null;
       tbody.querySelectorAll('.row-dragging, .row-drop-target').forEach(el => el.classList.remove('row-dragging', 'row-drop-target'));
     });
   });
 
   tbody.querySelectorAll('tr.reorderable-row').forEach(tr => {
     tr.addEventListener('dragover', (e) => {
+      if (!document.body.classList.contains('master-edit-mode') || dragSrcIndex === null) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = 'move';
       tbody.querySelectorAll('.row-drop-target').forEach(el => el.classList.remove('row-drop-target'));
@@ -3934,6 +5767,7 @@ function initRowDragForMasterTable(table, category) {
     });
     tr.addEventListener('dragleave', () => tr.classList.remove('row-drop-target'));
     tr.addEventListener('drop', (e) => {
+      if (!document.body.classList.contains('master-edit-mode')) return;
       e.preventDefault();
       tr.classList.remove('row-drop-target');
       const targetIndex = parseInt(tr.dataset.rowindex);
@@ -3942,6 +5776,7 @@ function initRowDragForMasterTable(table, category) {
         const dt = e.dataTransfer.getData('text/plain');
         src = dt ? parseInt(dt) : null;
       }
+      dragSrcIndex = null;
       if (src != null && !isNaN(src) && src !== targetIndex) {
         reorderCategoryRow(category, src, targetIndex);
       }
@@ -3950,56 +5785,72 @@ function initRowDragForMasterTable(table, category) {
 }
 
 /**
- * משנה את סדר האמצעים (שורות) עבור השבוע הנוכחי, ממפה מחדש את הנתונים של
- * כל הטבלאות בקטגוריה (מנהל + פלוגות + גרסאות מאושרות) כדי לשמור התאמה.
+ * משנה את סדר האמצעים מהשבוע הנצפה ואילך. רק סדר התצוגה משתנה (ראו "סדר התצוגה של האמצעים") - הנתונים לא זזים,
+ * ולכן ההזזה מיידית. fromIndex / toIndex הם מספרי שורת אחסון (data-rowindex): האמצעי fromIndex מוצב לפני
+ * toIndex כשמזיזים למעלה, ואחריו כשמזיזים למטה.
  */
 async function reorderCategoryRow(category, fromIndex, toIndex) {
-  const rows = getRowsForWeek(category, currentWeek, currentYear);
+  const week = currentWeek, year = currentYear;
+  if (_readFailedStrict(ROW_ORDER_KEY)) { _warnReadFailed(); return; }   // אחרת קובץ הסדר בשרת היה מוחלף ברשומה אחת
+  const rows = getRowsForWeek(category, week, year);
+  // האינדקסים הם של השורות שעל המסך: אם הרשימה השתנתה ממחשב אחר והמסך עוד לא התרענן, מתרגמים אותם לפי שם האמצעי
+  const mainTable = document.getElementById(category === 'kesher' ? 'keshertable' : 'optictable');
+  const screenList = (mainTable && mainTable.tBodies[0] && mainTable.tBodies[0]._rowNames) || rows;
+  const screenIsStale = JSON.stringify(screenList) !== JSON.stringify(rows);
+  if (screenIsStale) {
+    const screenKeys = _rowNameKeys(screenList), nowKeys = _rowNameKeys(rows);
+    fromIndex = screenKeys[fromIndex] === undefined ? -1 : nowKeys.indexOf(screenKeys[fromIndex]);
+    toIndex = screenKeys[toIndex] === undefined ? -1 : nowKeys.indexOf(screenKeys[toIndex]);
+    if (fromIndex < 0 || toIndex < 0) { _flashNavNotice('רשימת האמצעים עודכנה ממחשב אחר - הטבלה מתרעננת.'); updateUIForWeek(); return; }
+  }
   // שורת "נושא שבוע" (0) קבועה בראש - לא ניתנת לגרירה או ליעד
   if (fromIndex <= 0 || toIndex <= 0 || fromIndex >= rows.length || toIndex >= rows.length) return;
+  // שורת ההערות בקשר קבועה בסוף
+  if (category === 'kesher' && (rows[fromIndex] === "הערות משיכה\\זיכוי" || rows[toIndex] === "הערות משיכה\\זיכוי")) return;
+  if (fromIndex === toIndex) return;
+  // בזמן שהוספה/מחיקה של אמצעי כותבת את השבוע המוצג - הטבלה עומדת להיבנות מחדש, מחכים לה
+  if (_rowSaveBlock) { _flashNavNotice('רגע - הטבלה עדיין מתעדכנת.'); return; }
 
-  await saveCurrentWeek(); // שמירת עריכות ה-DOM הנוכחיות לפני מיפוי מחדש
+  const order = _rowDisplayOrder(category, week, year, rows);
+  const keys = _rowNameKeys(rows);
+  const placeAfter = order.indexOf(fromIndex) < order.indexOf(toIndex);
+  const movedKey = keys[fromIndex], refKey = keys[toIndex];
+  const move = (names) => {
+    if (names.indexOf(movedKey) < 0 || names.indexOf(refKey) < 0) return names;
+    const rest = names.filter(k => k !== movedKey);
+    rest.splice(rest.indexOf(refKey) + (placeAfter ? 1 : 0), 0, movedKey);
+    return rest;
+  };
 
-  // בניית תמורה (permutation) של אינדקסי השורות
-  const order = rows.map((_, i) => i);
-  const [moved] = order.splice(fromIndex, 1);
-  order.splice(toIndex, 0, moved);
+  const file = _readRowOrderFile();
+  const here = year * 100 + week;
+  const entries = _rowOrderEntries(file, category).filter(e => e.y * 100 + e.w !== here);
+  // שבועות מאוחרים שכבר יש להם סדר משלהם - אותה הזזה חלה גם עליהם
+  const updated = entries.map(e => (e.y * 100 + e.w > here ? { w: e.w, y: e.y, names: move(e.names) } : e));
+  updated.push({ w: week, y: year, names: move(order.map(i => keys[i])) });
+  updated.sort((a, b) => (a.y * 100 + a.w) - (b.y * 100 + b.w));
+  file[category] = updated;
 
-  // רשימת אמצעים חדשה
-  const newRows = order.map(i => rows[i]);
-  persist(getRowsStorageKey(category, currentWeek, currentYear), newRows);
-
-  // מיפוי מחדש של הנתונים לכל הטבלאות בקטגוריה
-  const tableList = category === 'kesher' ? KESHER_TABLE_LIST : OPTIC_TABLE_LIST;
-  // oldRow -> newRow (להמרת מפתחות של פלוגות שנוספו: x<מזהה>_<שורה>)
-  const newRowOf = {};
-  order.forEach((oldRow, newRow) => { newRowOf[oldRow] = newRow; });
-  for (const t of tableList) {
-    for (const suffix of ['', '_published']) {
-      const key = getStorageKey(t.id, currentWeek, currentYear) + suffix;
-      const data = await fetchTableData(key);
-      if (!data) continue;
-      const newData = {};
-      order.forEach((oldRow, newRow) => {
-        for (let c = 0; c < t.dataCols; c++) {
-          const oldIdx = oldRow * t.dataCols + c;
-          const newIdx = newRow * t.dataCols + c;
-          if (data[oldIdx] !== undefined) newData[newIdx] = data[oldIdx];
-        }
-      });
-      Object.keys(data).forEach(k => {
-        const px = _coParseExtraKey(k);
-        if (px && newRowOf[px.r] !== undefined) newData['x' + px.id + '_' + newRowOf[px.r]] = data[k];
-      });
-      persist(key, newData);
-    }
+  // קודם שומרים מקומית (סינכרוני) ומזיזים את השורות על המסך; השמירה לשרת ממשיכה ברקע
+  const saving = persist(ROW_ORDER_KEY, file);
+  _rowStructureEpoch++;   // טעינת טבלה שכבר באוויר תתחיל מחדש
+  const newOrder = _rowDisplayOrder(category, week, year, rows);
+  // כשהמסך מיושן מספרי השורות שעליו שייכים לרשימה הישנה - לא מזיזים אותן, בונים את הטבלה מחדש
+  if (!screenIsStale) {
+    (category === 'kesher' ? KESHER_TABLE_LIST : OPTIC_TABLE_LIST).forEach(t => {
+      const table = document.getElementById(t.id);
+      if (table) _applyRowOrderToTable(table, newOrder);
+    });
   }
-
-  // רענון טבלת המנהל הנוכחית
-  const masterId = category === 'kesher' ? 'keshertable' : 'optictable';
-  await loadTableData(masterId, currentWeek, currentYear);
-  recalcAll(masterId, tableConfigs[masterId]);
   if (typeof resetUndoHistory === 'function') resetUndoHistory();
+  if (screenIsStale) updateUIForWeek();
+  const haktzaot = document.getElementById('haktzaot');
+  if (haktzaot && haktzaot.style.display !== 'none') {
+    if (typeof renderHaktzaot === 'function') renderHaktzaot();
+    if (typeof renderHaktzaotOptic === 'function') renderHaktzaotOptic();
+  }
+  const ok = await saving;
+  if (ok === false) _flashNavNotice('סדר השורות נשמר במכשיר הזה ויסונכרן לשרת כשהחיבור יחזור.');
 }
 
 function promptAddItemRow(category) {
@@ -4032,63 +5883,316 @@ function _weeksFromCurrentOnward() {
  * הגרסה שפורסמה נשארת במבנה הישן, מה שגורם לכל תא אחרי נקודת ההוספה/מחיקה להיראות "השתנה
  * מאז הפרסום" בטעות (סימון כתום שגוי בכל הטבלה).
  */
-async function _remapRowStructureForward(category, transform) {
-  const tableList = category === 'kesher' ? KESHER_TABLE_LIST : OPTIC_TABLE_LIST;
-  const weeks = _weeksFromCurrentOnward();
+let _rowRemapBusy = false;
+// true בין רגע כתיבת המבנה החדש לשבוע הנוכחי לבין רענון המסך: ה-DOM עדיין במבנה הישן ושמירה שלו הייתה מקלקלת את המפתחות
+let _rowSaveBlock = false;
 
-  const rowListSnapshots = {};
-  const hasExplicitSave = {};
-  await _runInBatches(weeks, 8, async ({ w, y }) => {
-    const key = getRowsStorageKey(category, w, y);
-    const remote = await fetchTableData(key);
-    hasExplicitSave[`${w}_${y}`] = remote !== null && remote !== undefined;
-    rowListSnapshots[`${w}_${y}`] = remote || getRowsForWeek(category, w, y);
+/** הודעה קטנה בפינת המסך בזמן שהשבועות הבאים מתעדכנים ברקע (ריקה = הסרה). */
+function _rowRemapToast(text) {
+  let t = document.getElementById('row-remap-toast');
+  if (!text) { if (t) t.remove(); return; }
+  if (!t) {
+    t = document.createElement('div');
+    t.id = 'row-remap-toast';
+    t.className = 'row-remap-toast';
+    document.body.appendChild(t);
+  }
+  t.textContent = text;
+}
+
+/** true (ומציגה הודעה) אם עדיין רץ עדכון קודם של שורות לשבועות הבאים - פעולה חדשה תחכה לסיומו. */
+function _rowOpBusyGuard() {
+  if (!_rowRemapBusy) { _rowRemapBusy = true; return false; }   // תופסת את הדגל סינכרונית - שתי לחיצות באותו רגע לא יעברו שתיהן
+  const t = document.getElementById('row-remap-toast');
+  if (t) { t.classList.remove('blink'); void t.offsetWidth; t.classList.add('blink'); }
+  return true;
+}
+/** בדיקה בלבד (בלי לתפוס): האם עדיין רץ עדכון קודם. */
+function _rowOpPeekBusy() {
+  if (!_rowRemapBusy) return false;
+  const t = document.getElementById('row-remap-toast');
+  if (t) { t.classList.remove('blink'); void t.offsetWidth; t.classList.add('blink'); }
+  return true;
+}
+/** שחרור הדגל כשפעולה שתפסה אותו מסתיימת בלי להפעיל עדכון (ביטול/שגיאה). */
+function _rowOpRelease() { _rowRemapBusy = false; _rowRemapToast(''); }
+window.addEventListener('beforeunload', (e) => {
+  if (_rowRemapBusy) { e.preventDefault(); e.returnValue = ''; }
+});
+
+/**
+ * שינוי מבנה שורה (הוספה/מחיקה/הזזה) חל מהשבוע הנוכחי ועד סוף השנה הבאה, ומיפוי מחדש של כל הנתונים
+ * (טיוטה + גרסה מפורסמת של כל הטבלאות בקטגוריה) ושל רשימת השורות לכל שבוע.
+ *
+ * בשני שלבים, כדי שהמסך יתעדכן מיד גם מול שרת איטי (SharePoint):
+ *  1. השבוע הנוכחי - נקרא, ממופה ונכתב (מקומית מיד; הכתיבה לשרת ממשיכה ברקע) ורק אחר כך הפונקציה חוזרת,
+ *     כך שהקוראת מרעננת את המסך מיד. קריאה של מפתח שנמצא בדרך לשרת מחזירה את הערך החדש (DataService._inflight).
+ *  2. כל השבועות הבאים - ברקע, בקבוצות, עם הודעת התקדמות; בזמן זה פעולת שורות נוספת ממתינה (_rowOpBusyGuard).
+ *
+ * חשוב: קריאה/כתיבה דרך fetchTableData/persist (מודעים לשרת מרכזי) ולא ישירות מ-localStorage - שבוע עתידי
+ * שהמכשיר הזה מעולם לא טען נשמט אחרת מהמיפוי. כולל _published (אחרת כל תא אחרי נקודת השינוי נראה "השתנה
+ * מאז הפרסום" בטעות). מפתחות שלא קיימים בשרת (לפי רשימת הקבצים, קריאה אחת) לא נקראים בכלל - מקצר מאוד
+ * את הפעולה (בעבר כ-1,200 קריאות 404 מיותרות). snapshot של כל רשימות השורות נלקח לפני כל כתיבה (הורשת רשימה
+ * משבוע קודם לא תמופה פעמיים).
+ */
+async function _remapRowStructureForward(category, transform) {
+  // הדגל נתפס כבר ב-_rowOpBusyGuard (מרגע תחילת הפעולה, לא רק כשמתחיל השלב ברקע): בזמן קריאת רשימת הקבצים
+  // וה-snapshots (שניות מול שרת איטי) לחיצה נוספת הייתה אחרת מריצה מיפוי שני במקביל על אותם קבצים.
+  _rowRemapBusy = true;
+  let backgroundStarted = false;
+  try {
+    backgroundStarted = await _remapRowStructureForwardImpl(category, transform);
+  } finally {
+    if (!backgroundStarted) { _rowRemapBusy = false; _rowRemapFromOrd = null; _rowRemapToast(''); }
+  }
+}
+
+/** מרעננת את המסך אחרי שינוי מבנה שורות ורק אז משחררת את חסימת השמירה (_rowSaveBlock). */
+async function _rowOpRefreshUI() {
+  try { await updateUIForWeek(); } finally { _rowSaveBlock = false; }
+}
+
+async function _remapRowStructureForwardImpl(category, transform) {
+  const tableList = category === 'kesher' ? KESHER_TABLE_LIST : OPTIC_TABLE_LIST;
+  // נקודת ההתחלה נקבעת פעם אחת; עד סוף שלב 1 אין מעבר שבוע בכלל (0 = חוסם הכול), ואז רק שבועות מאוחרים חסומים
+  const startWeek = currentWeek, startYear = currentYear;
+  _rowRemapFromOrd = 0;
+  const weeks = _weeksFromCurrentOnward();
+  const hasDS = typeof DataService !== 'undefined';
+
+  let remoteKeys = null;
+  if (hasDS && typeof DataService.listRemoteKeys === 'function') {
+    try { remoteKeys = await DataService.listRemoteKeys(); } catch (e) { remoteKeys = null; }
+  }
+  // שנים מאוחרות יותר שכבר יש להן נתונים/רשימות בשרת (מעבר לשנה הבאה) - השינוי חל גם עליהן, אחרת הן נשארות במבנה הישן
+  if (remoteKeys) {
+    let lastYear = currentYear + 1;
+    remoteKeys.forEach(k => {
+      const m = /_year(\d{4})(?:_|$)/.exec(k);
+      if (!m || !(k.indexOf('rowList_' + category) === 0 || tableList.some(t => k.indexOf(t.id + '_week') === 0))) return;
+      const y = +m[1];
+      if (y > lastYear && y <= currentYear + 8) lastYear = y;
+    });
+    for (let y = currentYear + 2; y <= lastYear; y++) for (let w = 1; w <= getWeeksInYear(y); w++) weeks.push({ w, y });
+  }
+  const exists = (key) => {
+    if (!remoteKeys) return true;
+    if (remoteKeys.has(key)) return true;
+    try { if (localStorage.getItem(key) !== null) return true; } catch (e) { /* ignore */ }
+    return hasDS && (Object.prototype.hasOwnProperty.call(DataService._syncQueue || {}, key)
+      || Object.prototype.hasOwnProperty.call(DataService._inflight || {}, key));
+  };
+
+  // snapshot של רשימות השורות של כל השבועות (לפני שנכתב משהו)
+  // קריאה שנכשלה (להבדיל מ"אין קובץ") לעולם לא נחשבת "אין נתונים"
+  const readStrict = async (key) => {
+    const v = await fetchTableData(key);
+    const failed = hasDS && typeof DataService.readFailed === 'function' && DataService.readFailed(key);
+    const onServer = remoteKeys ? remoteKeys.has(key) : true;
+    if (onServer && (failed || (remoteKeys && (v === null || v === undefined)))) throw new Error('row remap: read failed for ' + key);
+    return v;
+  };
+  const explicit = {};
+  try {
+    await _runInBatches(weeks, 12, async ({ w, y }) => {
+      const key = getRowsStorageKey(category, w, y);
+      if (!exists(key)) return;
+      const v = await readStrict(key);
+      if (Array.isArray(v) && v.length) explicit[`${w}_${y}`] = v;
+    });
+  } catch (e) {
+    // בלי רשימת האמצעים המדויקת של כל שבוע אי אפשר להזיז את הנתונים נכון - מבטלים לפני שנכתב משהו
+    console.error(e);
+    alert('לא ניתן היה לקרוא מהשרת את רשימות האמצעים של השבועות הבאים, ולכן הפעולה בוטלה ושום דבר לא שונה. אפשר לנסות שוב.');
+    return false;
+  }
+  // הרשימה התקפה לכל שבוע לפי כללי הירושה של getRowsForWeek, אבל מחושבת לפי סדר השבועות - אחרת שבוע בלי רשימה
+  // משלו היה יורש רשימה ישנה כשהרשימה של שבוע קודם עוד לא הגיעה מהשרת (ואז הנתונים שלו זזו לשורות הלא נכונות)
+  const snaps = {};
+  let prevList = null;
+  weeks.forEach(({ w, y }, i) => {
+    const id = `${w}_${y}`;
+    let list = explicit[id];
+    if (!list) {
+      if (i === 0) list = getRowsForWeek(category, w, y);
+      else list = prevList;
+    }
+    if (category === 'kesher') list = list.map(n => (n === "משיכה\\זיכוי" ? "הערות משיכה\\זיכוי" : n));
+    snaps[id] = list;
+    prevList = list;
   });
 
-  const rowListWrites = [];
-  const dataTasks = [];
+  const plan = [];
   for (const { w, y } of weeks) {
-    const currentList = rowListSnapshots[`${w}_${y}`];
-    const { newList, insertIdx } = transform(currentList);
-    if (!newList) continue; // transform מחזירה null אם אין שינוי רלוונטי לשבוע הזה (למשל אמצעי שכבר לא קיים)
+    const { newList, insertIdx } = transform(snaps[`${w}_${y}`], { w, y });
+    if (!newList) continue; // אין שינוי רלוונטי לשבוע הזה (למשל אמצעי שכבר לא קיים)
+    plan.push({ w, y, newList, insertIdx });
+  }
+  if (!plan.length) return;
 
-    if ((w === currentWeek && y === currentYear) || hasExplicitSave[`${w}_${y}`]) {
-      rowListWrites.push({ key: getRowsStorageKey(category, w, y), data: newList });
-    }
+  // קורא וממפה שבוע אחד ושולח את הכתיבות (בלי לחכות להן); מחזירה {done} - הבטחה לסיום הכתיבות לשרת
+  const dispatchWeek = async ({ w, y, newList, insertIdx }, low) => {
+    const writes = [];
+    const tasks = [];
     tableList.forEach(t => {
       ['', '_published'].forEach(suffix => {
-        dataTasks.push({ key: getStorageKey(t.id, w, y) + suffix, cols: t.dataCols, insertIdx });
+        const key = getStorageKey(t.id, w, y) + suffix;
+        if (exists(key)) tasks.push({ key, cols: t.dataCols, unit: _isUnitDataTableId(t.id) });
       });
     });
-  }
-
-  await _runInBatches(rowListWrites, 8, async ({ key, data }) => persist(key, data));
-
-  await _runInBatches(dataTasks, 8, async ({ key, cols, insertIdx }) => {
-    const oldData = await fetchTableData(key);
-    if (!oldData) return;
-    const newData = {};
-    Object.keys(oldData).forEach(idxStr => {
-      // מפתח של פלוגה שנוספה (x<מזהה>_<שורה>) - רק מספר השורה משתנה, העמודה היא המזהה עצמו.
-      const px = _coParseExtraKey(idxStr);
-      if (px) {
-        const newRx = insertIdx(px.r);
-        if (newRx !== null) newData['x' + px.id + '_' + newRx] = oldData[idxStr];
-        return;
-      }
-      const idx = parseInt(idxStr);
-      if (isNaN(idx)) return;
-      const r = Math.floor(idx / cols);
-      const c = idx % cols;
-      const newR = insertIdx(r);
-      if (newR !== null) newData[newR * cols + c] = oldData[idxStr];
+    const masterId = category === 'kesher' ? 'keshertable' : 'optictable';
+    const pendKey = getPendingImportKey(masterId, w, y);
+    const ackKey = getAckStorageKey(masterId, w, y);
+    // כל הקריאות של השבוע נעשות קודם, ורק אם כולן הצליחו כותבים משהו: קובץ שקיים בשרת וקריאתו נכשלה (זמן קצוב/
+    // עומס) לא נחשב "ריק" - אחרת השבוע היה מדולג בלי לדווח, אבל רשימת השורות שלו כן הייתה מתעדכנת (נתונים ורשימה לא תואמים).
+    // שבועות הרקע (שלב 2) בעדיפות נמוכה ברשת: רענון המסך של המשתמש לא ממתין בתור מאחורי מאות הבקשות שלהם
+    const lowKeys = (low && hasDS && DataService._lowPriorityKeys)
+      ? [...tasks.map(t => t.key), pendKey, ackKey, getRowsStorageKey(category, w, y)] : [];
+    lowKeys.forEach(k => DataService._lowPriorityKeys.add(k));
+    const releaseLow = () => lowKeys.forEach(k => DataService._lowPriorityKeys.delete(k));
+    let datas, pendList, ackObj;
+    try {
+      [datas, pendList, ackObj] = await Promise.all([
+        Promise.all(tasks.map(t => readStrict(t.key))),
+        exists(pendKey) ? readStrict(pendKey) : Promise.resolve(null),
+        exists(ackKey) ? readStrict(ackKey) : Promise.resolve(null)
+      ]);
+    } catch (e) { releaseLow(); throw e; }
+    _rowStructureEpoch++;
+    tasks.forEach(({ key, cols, unit }, ti) => {
+      let oldData = datas[ti];
+      if (!oldData) return;
+      // קובץ של גדוד שנכתב לפי רשימה אחרת (למשל שמירה שנחתה אחרי שינוי קודם) - מסדרים אותו קודם לפי רשימת השבוע
+      if (unit) oldData = _alignDataToList(oldData, snaps[`${w}_${y}`], cols);
+      const newData = {};
+      Object.keys(oldData).forEach(idxStr => {
+        // מפתח של פלוגה שנוספה (x<מזהה>_<שורה>) - רק מספר השורה משתנה, העמודה היא המזהה עצמו.
+        const px = _coParseExtraKey(idxStr);
+        if (px) {
+          const newRx = insertIdx(px.r);
+          if (newRx !== null) newData['x' + px.id + '_' + newRx] = oldData[idxStr];
+          return;
+        }
+        const idx = parseInt(idxStr);
+        if (isNaN(idx)) return;
+        const r = Math.floor(idx / cols);
+        const c = idx % cols;
+        const newR = insertIdx(r);
+        if (newR !== null) newData[newR * cols + c] = oldData[idxStr];
+      });
+      if (unit) newData[ROWS_META] = newList.slice();
+      writes.push(persist(key, newData));
     });
-    persist(key, newData);
-  });
+    // סימוני הכתום של טבלת המנהל תלויים במיקום השורות ולכן חייבים לעבור מיפוי יחד עם הנתונים: (1) רשימת
+    // האינדקסים הממתינים להפצה (pendingImport) ו-(2) רשימת האישורים של המנהל לדרישות הגדודים (mgrAck, מפתח
+    // "<טבלת-גדוד>_<אינדקס>"). בלעדיהם אחרי הזזת/מחיקת שורה הסימונים "קופצים" לתאים הלא נכונים.
+    const masterCols = (tableList.find(t => t.id === masterId) || {}).dataCols || 1;
+    const mapIdx = (v, cols) => {
+      const px = _coParseExtraKey(v);
+      if (px) { const nr = insertIdx(px.r); return nr === null ? null : 'x' + px.id + '_' + nr; }
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 0) return v;
+      const nr = insertIdx(Math.floor(n / cols));
+      return nr === null ? null : nr * cols + (n % cols);
+    };
+    {
+      const list = pendList;
+      if (Array.isArray(list) && list.length) {
+        const mapped = list.map(v => mapIdx(v, masterCols)).filter(v => v !== null);
+        writes.push(persist(pendKey, mapped));
+      }
+    }
+    {
+      const ack = ackObj;
+      if (ack && typeof ack === 'object' && Object.keys(ack).length) {
+        const out = {};
+        Object.keys(ack).forEach(k => {
+          const src = tableList.find(t => t.id !== masterId && k.startsWith(t.id + '_'));
+          if (!src) { out[k] = ack[k]; return; }
+          const m2 = mapIdx(k.slice(src.id.length + 1), src.dataCols);
+          if (m2 !== null) out[src.id + '_' + m2] = ack[k];
+        });
+        writes.push(persist(ackKey, out));
+      }
+    }
+    // רשימת השורות נכתבת במפורש לכל שבוע שמושפע (לא נשענים על הורשה): מכשיר שמעולם לא טען שבוע מסוים
+    // קורא מהשרת רק את המפתח של השבוע שהוא מציג (וההורשה נקטעת בגבול שנה).
+    writes.push(persist(getRowsStorageKey(category, w, y), newList));
+    return { done: Promise.all(writes).finally(releaseLow) };
+  };
+
+  // שלב 1: השבוע הנוכחי - מקומית מיד
+  const isCur = (it) => it.w === startWeek && it.y === startYear;
+  const curItem = plan.find(isCur);
+  const rest = plan.filter(it => it !== curItem);
+  let curDone = Promise.resolve([true]);
+  if (curItem) {
+    // מרגע שהמפתחות כבר במבנה החדש ועד שהמסך מתרענן (_rowOpRefreshUI) אסור לשמור את ה-DOM הישן - הוא היה נכתב על המפתחות החדשים
+    _rowSaveBlock = true;
+    try {
+      curDone = (await dispatchWeek(curItem)).done;
+    } catch (e) {
+      _rowSaveBlock = false;
+      console.error('row remap: current week failed', e);
+      alert('לא ניתן היה לקרוא את נתוני השבוע הנוכחי מהשרת, ולכן הפעולה בוטלה ושום דבר לא שונה. אפשר לנסות שוב.');
+      return false;
+    }
+  }
+  // מעכשיו ועד סוף העדכון ברקע אי אפשר לפתוח שבועות מאוחרים מהשבוע הזה (עדיין לא ממופים)
+  _rowRemapFromOrd = startYear * 100 + startWeek;
+
+  // שלב 2: שאר השבועות ברקע
+  _rowRemapBusy = true;
+  const total = rest.length;
+  let finished = 0;
+  _rowRemapToast(total ? `מעדכן את השבועות הבאים... 0/${total}` : 'שומר בשרת...');
+  (async () => {
+    let failed = 0, readFailed = 0;
+    try {
+      for (let i = 0; i < rest.length; i += 12) {
+        const batch = rest.slice(i, i + 12);
+        const results = await Promise.all(batch.map(async (it) => {
+          try { const { done } = await dispatchWeek(it, true); return (await done).every(Boolean) ? 'ok' : 'unsaved'; }
+          catch (e) {
+            // הקריאה נכשלה לפני שנכתב משהו בשבוע הזה: הנתונים נשארו במבנה הישן, ולכן גם רשימת השורות שלו מוצמדת
+            // במפורש למבנה הישן (אחרת הוא היה יורש את הרשימה החדשה מהשבוע הקודם ומוצג מוסט)
+            console.error('row remap week failed', e);
+            try { persist(getRowsStorageKey(category, it.w, it.y), snaps[`${it.w}_${it.y}`]); } catch (e2) { /* ignore */ }
+            return 'read';
+          }
+        }));
+        failed += results.filter(r => r === 'unsaved').length;
+        readFailed += results.filter(r => r === 'read').length;
+        finished += batch.length;
+        _rowRemapToast(`מעדכן את השבועות הבאים... ${finished}/${total}`);
+      }
+      const curRes = await curDone;
+      if (!curRes.every(Boolean)) failed++;
+    } catch (e) {
+      console.error('row remap failed', e);
+      failed++;
+    } finally {
+      _rowRemapBusy = false;
+      _rowRemapFromOrd = null;
+      _rowRemapToast('');
+    }
+    if (readFailed) alert(`${readFailed} שבועות לא עודכנו כי הקריאה שלהם מהשרת נכשלה - הם נשארו במבנה השורות הקודם ואינם פגומים. אפשר לנסות שוב את הפעולה כשהחיבור תקין.`);
+    if (failed) alert(`עדכון השורות נשמר מקומית, אך ${failed} שבועות עדיין לא נשמרו בשרת - הם יסונכרנו אוטומטית כשהחיבור יחזור.`);
+  })();
+  return true;
 }
 
 async function addItemRow(category, itemName) {
+  const existingNames = getRowsForWeek(category, currentWeek, currentYear).map(n => String(n).trim().toLowerCase());
+  if (existingNames.includes(String(itemName).trim().toLowerCase())) {
+    alert(`האמצעי "${itemName}" כבר קיים בטבלה - הזזה ומחיקה של שורות פועלות לפי שם האמצעי, ולכן אי אפשר שיהיו שני אמצעים באותו שם.`);
+    return;
+  }
+  if (_rowOpBusyGuard()) return;
+  try {
+  const wanted = String(itemName).trim().toLowerCase();
   await _remapRowStructureForward(category, (currentList) => {
+    if (currentList.some(n => String(n).trim().toLowerCase() === wanted)) return { newList: null };   // כבר קיים בשבוע הזה
     let insertAt = currentList.length;
     if (category === 'kesher' && currentList[currentList.length - 1] === "הערות משיכה\\זיכוי") {
       insertAt = currentList.length - 1;
@@ -4097,21 +6201,32 @@ async function addItemRow(category, itemName) {
     newList.splice(insertAt, 0, itemName);
     return { newList, insertIdx: (r) => (r < insertAt ? r : r + 1) };
   });
-
-  updateUIForWeek();
+  } finally { await _rowOpRefreshUI(); }
 }
 
-async function deleteRowItem(category, rowIndex) {
+async function deleteRowItem(category, rowIndex, btn) {
+  if (_rowOpPeekBusy()) return;
   const currentList = getRowsForWeek(category, currentWeek, currentYear);
-  const itemName = currentList[rowIndex];
+  // מוחקים את האמצעי שכתוב בשורה שנלחצה (ולא "מה שנמצא כרגע במקום הזה ברשימה": אם הרשימה השתנתה ממחשב אחר
+  // והמסך עוד לא התרענן זה אמצעי אחר). שם כפול מובחן לפי המופע שלו.
+  const tbodyOfBtn = btn && btn.closest ? btn.closest('tbody') : null;
+  const screenList = (tbodyOfBtn && tbodyOfBtn._rowNames) || currentList;
+  const itemKey = _rowNameKeys(screenList)[rowIndex];
+  const index = itemKey === undefined ? -1 : _rowNameKeys(currentList).indexOf(itemKey);
+  if (index < 0) {
+    alert('האמצעי הזה כבר לא קיים ברשימה (היא עודכנה ממחשב אחר). הטבלה תתרענן.');
+    updateUIForWeek();
+    return;
+  }
+  const itemName = currentList[index];
   if (!itemName) return;
 
-  if (rowIndex === 0) {
+  if (index === 0) {
     alert("לא ניתן למחוק את שורת נושא השבוע.");
     return;
   }
 
-  if (category === 'kesher' && rowIndex === currentList.length - 1 && itemName === "הערות משיכה\\זיכוי") {
+  if (category === 'kesher' && index === currentList.length - 1 && itemName === "הערות משיכה\\זיכוי") {
     alert("לא ניתן למחוק את שורת \"הערות משיכה\\זיכוי\".");
     return;
   }
@@ -4120,15 +6235,16 @@ async function deleteRowItem(category, rowIndex) {
   if (!confirm(`האם למחוק את האמצעי "${itemName}" מטבלאות ${catName} משבוע ${currentWeek} והלאה?`)) {
     return;
   }
+  if (_rowOpBusyGuard()) return;
 
+  try {
   await _remapRowStructureForward(category, (listW) => {
-    const targetIdx = listW.indexOf(itemName);
+    const targetIdx = _rowNameKeys(listW).indexOf(itemKey);
     if (targetIdx === -1) return { newList: null };
     const newList = listW.filter((_, idx) => idx !== targetIdx);
     return { newList, insertIdx: (r) => (r === targetIdx ? null : (r < targetIdx ? r : r - 1)) };
   });
-
-  updateUIForWeek();
+  } finally { await _rowOpRefreshUI(); }
 }
 
 const KESHER_ROW_NAMES = DEFAULT_KESHER_ROWS;
@@ -4148,13 +6264,19 @@ async function buildHaktzaotRows(data, names, totalCols, startCol, endCol, tbody
   const tbody = document.getElementById(tbodyId);
   if (!tbody) return;
 
+  let rowCategory = null;
   if (typeof names === 'string') {
+    rowCategory = names;
     names = await getRowsForWeek(names, currentWeek, currentYear);
   } else if (names === KESHER_ROW_NAMES) {
+    rowCategory = 'kesher';
     names = await getRowsForWeek('kesher', currentWeek, currentYear);
   } else if (names === OPTIC_ROW_NAMES) {
+    rowCategory = 'optic';
     names = await getRowsForWeek('optic', currentWeek, currentYear);
   }
+  // אותו סדר תצוגה כמו בטבלאות הדרישה (הנתונים עצמם לפי מספר שורת האחסון)
+  const displayOrder = rowCategory ? _rowDisplayOrder(rowCategory, currentWeek, currentYear, names) : names.map((_, i) => i);
 
   // טבלת הקצאות של גדוד: עמודות הפלוגות (כולל פלוגות שנוספו, בלי אלה שהוסרו) נקבעות לפי
   // מבנה הפלוגות של השבוע - ראו "פלוגות דינמיות". הכותרת נבנית מחדש לפי אותה תוכנית.
@@ -4167,12 +6289,13 @@ async function buildHaktzaotRows(data, names, totalCols, startCol, endCol, tbody
   // _renderDataChanged. בלי זה טבלת ההקצאות (קשר/אופטיקה בעמוד יחידה) "נעלמת ומופיעה" בכל
   // מחזור רענון אוטומטי (כל כמה שניות) כשתצוגת "הקצאות" פתוחה, גם כשלא השתנה כלום - אותה
   // תבנית בדיוק כמו loadHadragTables/loadShekemTables/renderHaktzaotModieinUnit (אפיון QA: "מרצד").
-  if (!_renderDataChanged('haktzaot_' + tbodyId, { data, names, sig: hkPlan ? hkPlan.sig : '' })) return;
+  if (!_renderDataChanged('haktzaot_' + tbodyId, { data, names, order: displayOrder, sig: hkPlan ? hkPlan.sig : '' })) return;
 
   tbody.innerHTML = '';
   let hasAny = false;
 
-  names.forEach((name, rowIndex) => {
+  displayOrder.forEach(rowIndex => {
+    const name = names[rowIndex];
     let hasValue = false;
     const values = [];
 
@@ -4208,6 +6331,7 @@ async function buildHaktzaotRows(data, names, totalCols, startCol, endCol, tbody
     const colSpan = hkCols ? (hkCols.length + 1) : (endCol - startCol + 2);
     tbody.innerHTML = `<tr><td colspan="${colSpan}" style="text-align:center;">אין נתונים לשבוע זה</td></tr>`;
   }
+  if (isColumnMode()) _highlightPermittedColumns(getColumnRestriction());
 }
 
 /**
@@ -4277,6 +6401,7 @@ async function renderHaktzaotModieinUnit(sourceTableId, tbodyId, companyCount = 
     }
   }
   tbody.innerHTML = rowsHtml || emptyHtml;
+  if (isColumnMode()) _highlightPermittedColumns(getColumnRestriction());
 }
 
 /** מרנדרת הקצאות מודיעין עבור בא"ח איסו"ק */
@@ -4526,9 +6651,11 @@ function initTableListeners() {
             const subTableId = targetInput.dataset.subTableId;
             const subIndex = targetInput.dataset.subIndex;
             const tw = tableWeeks[tableId] || { week: currentWeek, year: currentYear };
-            const subKey = getStorageKey(subTableId, tw.week, tw.year);
+            const subKey = getStorageKey(subTableId, tw.week, tw.year) + '_published';
             const subSavedRaw = localStorage.getItem(subKey);
-            const subData = subSavedRaw ? JSON.parse(subSavedRaw) : {};
+            const subInfo = _rowTableInfo(subTableId);
+            let subData = subSavedRaw ? JSON.parse(subSavedRaw) : {};
+            if (subInfo) subData = _alignDataToList(subData, getRowsForWeek(subInfo.cat, tw.week, tw.year), subInfo.cols);
             const subVal = subData[subIndex] !== undefined ? String(subData[subIndex]).trim() : '';
 
             const ackKey = getAckStorageKey(tableId, tw.week, tw.year);
@@ -4538,6 +6665,19 @@ function initTableListeners() {
             persist(ackKey, ackData);
           }
           checkRequirementChanges(tableId);
+        } else if (MODIEIN_SOURCE_OF[tableId]) {
+          // הקלדה ידנית של המנהל בתא מודיעין מאשרת את הערך הנוכחי שפורסם ביחידה (הסימון הכתום נעלם)
+          const targetInput = e.target;
+          if (targetInput && targetInput.dataset && targetInput.dataset.subTableId !== undefined) {
+            const tw = tableWeeks[tableId] || { week: currentWeek, year: currentYear };
+            const subData = _readLocalJson(getStorageKey(targetInput.dataset.subTableId, tw.week, tw.year) + '_published');
+            const pv = subData[targetInput.dataset.subIndex];
+            const ackKey = getAckStorageKey(tableId, tw.week, tw.year);
+            const ackData = _readLocalJson(ackKey);
+            ackData[`${targetInput.dataset.subTableId}_${targetInput.dataset.subIndex}`] = (pv !== undefined && pv !== null) ? String(pv).trim() : '';
+            persist(ackKey, ackData);
+          }
+          checkModieinRequirementChanges(tableId);
         }
       });
     }
@@ -4587,7 +6727,53 @@ async function refreshSubTablePublishedCache() {
       keys.push(getStorageKey(cfg.sourceTableId, currentWeek, currentYear) + '_published');
     });
   });
+  // טבלאות המודיעין של המנהל: הנתונים המפורסמים של טבלת הדרישות של כל גדוד + מפתח האישור
+  Object.entries(MODIEIN_SOURCE_OF).forEach(([tableId, src]) => {
+    if (!document.getElementById(tableId)) return;
+    keys.push(getAckStorageKey(tableId, currentWeek, currentYear));
+    keys.push(getStorageKey(src, currentWeek, currentYear) + '_published');
+  });
   await Promise.all(keys.map(k => fetchTableData(k)));
+}
+
+/**
+ * סימון כתום בטבלאות המודיעין של המנהל (כמו בקשר/אופטיקה): תא שבו הגדוד שמר ופרסם ("שמור ומוכן לייבוא")
+ * ערך שונה ממה שהמנהל כבר אישר (ייבא / הקליד בעצמו) מסומן (req-changed). המפתח של תא בטבלת המנהל זהה
+ * למפתח של אותו תא בטבלת הדרישות של הגדוד, ולכן ההשוואה היא לפי מפתח אחסון (גם לפלוגות שנוספו).
+ * ייבוא ממלא את רשימת האישורים (importDirectToTable), והקלדה ידנית של המנהל בתא מאשרת אותו.
+ */
+const MODIEIN_SOURCE_OF = {
+  esukTable: 'reqesukTable', hirgTable: 'reqhirgTable', pikudTable: 'reqpikudTable',
+  tazamTable: 'reqtazamTable', bahalagTable: 'reqbahalagTable'
+};
+
+function _readLocalJson(key) {
+  try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : {}; } catch (e) { return {}; }
+}
+
+function checkModieinRequirementChanges(tableId) {
+  if (!tableId) { Object.keys(MODIEIN_SOURCE_OF).forEach(id => checkModieinRequirementChanges(id)); return; }
+  const src = MODIEIN_SOURCE_OF[tableId];
+  const table = document.getElementById(tableId);
+  const desc = _coDesc(tableId);
+  if (!src || !table || !desc || !table.tBodies[0]) return;
+  const tw = tableWeeks[tableId] || { week: currentWeek, year: currentYear };
+  const published = _readLocalJson(getStorageKey(src, tw.week, tw.year) + '_published') || {};
+  const ack = _readLocalJson(getAckStorageKey(tableId, tw.week, tw.year)) || {};
+
+  _coKeyedInputs(table, desc).forEach(({ input, key }) => {
+    const pv = published[key];
+    const subVal = (pv !== undefined && pv !== null) ? String(pv).trim() : '';
+    input.dataset.subTableId = src;
+    input.dataset.subIndex = String(key);
+    const ackVal = ack[`${src}_${key}`];
+    const changed = ackVal === undefined ? subVal !== '' : subVal !== ackVal;
+    const td = input.closest('td');
+    input.classList.toggle('req-changed', changed);
+    if (td) td.classList.toggle('req-changed-td', changed);
+    if (changed) input.title = `הדרישה עודכנה ביחידה ל: ${subVal || 'ריק'}`;
+    else input.removeAttribute('title');
+  });
 }
 
 /**
@@ -4612,7 +6798,9 @@ function checkRequirementChanges(tableId) {
     // שהיחידה כבר שמרה ופרסמה בפועל ("שמור ומוכן לייבוא"), לא כל הקלדה שטרם פורסמה (אפיון QA).
     const subKey = getStorageKey(config.sourceTableId, tw.week, tw.year) + '_published';
     const subSavedRaw = localStorage.getItem(subKey);
-    const subData = subSavedRaw ? JSON.parse(subSavedRaw) : {};
+    const subInfo = _rowTableInfo(config.sourceTableId);
+    let subData = subSavedRaw ? JSON.parse(subSavedRaw) : {};
+    if (subInfo) subData = _alignDataToList(subData, getRowsForWeek(subInfo.cat, tw.week, tw.year), subInfo.cols);
 
     const coDesc = _coDesc(tableId);
     const seg = coDesc && coDesc.segs ? coDesc.segs.find(s => s.bn === config.bn) : null;
@@ -4626,9 +6814,10 @@ function checkRequirementChanges(tableId) {
       row.querySelectorAll(`td[data-role="co"][data-bn="${config.bn}"]`).forEach(targetCell => {
         const input = targetCell.querySelector('.cell-input');
         if (!input) return;
+        const sr = _trStorageRow(row, r);   // מספר שורת האחסון (לא המיקום בתצוגה)
         const subIndex = input.dataset.xc !== undefined
-          ? 'x' + input.dataset.xc + '_' + r
-          : r * config.sourceCols + (+input.dataset.d - (seg ? seg.d0 : 0));
+          ? 'x' + input.dataset.xc + '_' + sr
+          : sr * config.sourceCols + (+input.dataset.d - (seg ? seg.d0 : 0));
         const subVal = subData[subIndex] !== undefined ? String(subData[subIndex]).trim() : '';
 
         input.dataset.subTableId = config.sourceTableId;
@@ -4727,6 +6916,363 @@ let shekemStagedBlocks = [];
 let reqGridDragMode = null; // null | 'create' | 'move' | 'resize'
 let reqGridDragCtx = null;
 
+/* ---------- שיבוצים מאושרים של היחידה: העברה / ביטול ----------
+   מי שמורשה לערוך את עמוד היחידה יכול לגרור (⠿) או לבטל (✕) שיבוץ של היחידה שאושר (שמגיע מבקשה שלה).
+   השינוי נכנס לתוקף ב-"שמור ומוכן לייבוא": ההצבה הישנה מוסרת מטבלאות המנהל (טיוטה ומפורסם, המשבצת מתפנה),
+   ובקשה שהועברה חוזרת למנהל כבקשה שעוד לא אושרה (status: 'pending') ומשובצת מחדש לאישורו. */
+/* לאיזה שבוע שייכים הבלוקים שבזיכרון (hadragStagedBlocks/shekemStagedBlocks): נקבע כשהם נטענים. בלי זה, בין הרגע
+   שהשבוע המוצג התחלף לרגע שבלוקי השבוע החדש נטענו, בלוקים של השבוע הקודם צוירו, נשמרו לטיוטה ואף נשלחו כבקשות של השבוע החדש */
+const _gridStateFor = { hadrag: null, shekem: null };
+function _gridStateWeekKey() { return currentWeek + '_' + currentYear; }
+
+/* האם הגריד של המנהל (חדר"ג/שק"ם) נטען בהצלחה מהשרת לשבוע המוצג. אחרי כשל קריאה המסך מושאר כמו שהוא ולא נשמר,
+   אחרת גריד ריק היה נכתב בחזרה לשרת ומוחק את כל השיבוצים (ואחר כך מופץ) */
+const _platoonLoadOk = {};
+const _gridShownFor = {};   // מזהה טבלה -> 'שבוע_שנה' שהיא נטענה אליו (רק אז מותר לשמור ממנה)
+/* טבלאות (קשר/אופטיקה/מודיעין) שהקריאה האחרונה שלהן מהשרת נכשלה: המסך שלהן ריק, ושמירה/העתקה ממנו הייתה דורסת בשרת את
+   הטבלה האמיתית בטבלה ריקה */
+const _tableLoadFailed = {};
+let _tableLoadFailNoticeAt = 0;
+
+let _reqGridOpBusy = 0;    // פעולת גריד (גרירה/מחיקה/הדבקה/ביטול) שעוד לא הסתיימה - אין רענון אוטומטי של הגריד בינתיים
+async function _gridOp(fn) {
+  _reqGridOpBusy++;
+  try { return await fn(); } finally { _reqGridOpBusy--; }
+}
+let unitCancelled = { hadrag: [], shekem: [] };     // שיבוצים מאושרים שבוטלו ועוד לא נשמרו
+let unitOwnLive = { hadrag: new Set(), shekem: new Set() };    // בקשות של היחידה שהשיבוץ שלהן מפורסם (אפשר להעביר/לבטל)
+let unitStaleLive = { hadrag: new Set(), shekem: new Set() };  // מפורסמות אבל כבר חזרו להמתנה - לא מוצגות כמאושרות
+// מונה שמירות של גריד היחידה: טעינה שהתחילה לפני שמירה לא תדרוס את המצב שאחריה
+let _unitCommitEpoch = 0;
+
+/** מזהי הבקשות שהשיבוץ המפורסם שלהן "משוחרר" (הועבר/בוטל/ממתין שוב) - לא מוצג ולא נחשב תפוס */
+function _releasedReqIds(type) {
+  const staged = type === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks;
+  return new Set([
+    ...staged.filter(b => b.fromApproved).map(b => b.reqId),
+    ...unitCancelled[type].map(e => e.reqId),
+    ...unitStaleLive[type]
+  ]);
+}
+
+function _unitCanEditHere() {
+  if (typeof AUTH === 'undefined' || !AUTH.canEditPage) return true;
+  return AUTH.canDistribute ? AUTH.canDistribute() : AUTH.canEditPage();
+}
+
+function _bookingLabel(type, info) {
+  const place = type === 'hadrag' ? (HADRAG_FACILITY_NAMES[info.facility] || 'חדר"ג') : 'שק"ם';
+  return `${place}, יום ${HADRAG_DAY_LABELS[info.day]}, ${rowIndexToTime(info.startRow)}-${rowIndexToTime(info.startRow + info.span)}`;
+}
+
+/** חזרה בדיוק למקום המקורי = אין שינוי, השיבוץ נשאר מאושר */
+function _isBackToOriginal(block) {
+  const o = block && block.orig;
+  return !!o && block.facility === o.facility && block.day === o.day && block.startRow === o.startRow
+    && block.span === o.span && String(block.text || '').trim() === String(o.text || '').trim();
+}
+
+function _revertIfBackToOriginal(stagedArr, idx) {
+  if (stagedArr[idx] && stagedArr[idx].fromApproved && _isBackToOriginal(stagedArr[idx])) stagedArr.splice(idx, 1);
+}
+
+/** גרירה של שיבוץ מאושר למשבצת אחרת: הופך אותו לבלוק "ממתין" במקום החדש */
+async function _moveApprovedBooking(ctx) {
+  const type = ctx.type;
+  let info = ctx.approved;
+  if (ctx.previewDay === undefined || !ctx.previewTbody) { await paintUnitRequestGrid(type); return; }
+  const facility = type === 'hadrag' ? ctx.previewTbody.id.replace('req-body-', '') : null;
+  if (facility === info.facility && ctx.previewDay === info.day && ctx.previewStartRow === info.startRow) { await paintUnitRequestGrid(type); return; }
+  if (info.manual) {
+    const id = await _adoptManualBooking(type, info);
+    if (!id) { alert('לא ניתן להזיז את השיבוץ כרגע: השיבוץ השתנה אצל המנהל, או שאין חיבור לשרת. רענן את העמוד ונסה שוב.'); await paintUnitRequestGrid(type); return; }
+    info = Object.assign({}, info, { reqId: id, manual: false });
+  }
+  const stagedArr = type === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks;
+  const conflict = await reqGridHasConflict(type, facility || 'shekem', ctx.previewDay, ctx.previewStartRow, ctx.previewStartRow + info.span - 1, stagedArr, -1, info.reqId);
+  if (conflict) {
+    alert('⛔ המשבצת תפוסה! יש לבחור מיקום פנוי.');
+    await paintUnitRequestGrid(type);
+    return;
+  }
+  const currentPage = window.location.pathname.split('/').pop();
+  if (!stagedArr.some(b => b.reqId === info.reqId)) {
+    stagedArr.push({
+      reqId: info.reqId,
+      facility, day: ctx.previewDay, startRow: ctx.previewStartRow, span: info.span,
+      text: info.text,
+      unitClass: PAGE_UNIT_MAP[currentPage] || 'bg-esuk',
+      unitName: PAGE_UNIT_NAMES[currentPage] || '',
+      fromApproved: true, dirty: true,
+      orig: { facility: info.facility, day: info.day, startRow: info.startRow, span: info.span, text: info.text }
+    });
+  }
+  await paintUnitRequestGrid(type);
+  if (typeof _recordUndoChangeImmediate === 'function') _recordUndoChangeImmediate();
+}
+
+/**
+ * שיבוץ שהמנהל הקליד בעצמו (בלי בקשה) בצבע של היחידה: מקשרת אותו לבקשה מאושרת חדשה של היחידה, כדי שהזזה/ביטול
+ * יעבדו כמו בכל שיבוץ מאושר שלה. הקישור נרשם בתא (טיוטה ומפורסם) וברשימת הבקשות. מחזירה את מזהה הבקשה, או null
+ * אם התא כבר לא מכיל את השיבוץ הזה.
+ */
+async function _adoptManualBooking(type, info) {
+  const week = currentWeek, year = currentYear;
+  const page = window.location.pathname.split('/').pop();
+  const tableId = type === 'hadrag' ? 'body-' + info.facility : 'body-shekem';
+  const cellKey = `${info.startRow}_${info.day}`;
+  const prefix = _platoonDataKeyPrefix(type);
+  const sameText = (cell) => cell && !cell.reqId && String(cell.val || '').trim() === String(info.text || '').trim();
+  // 1. השיבוץ המפורסם (מה שהיחידה רואה) עדיין זהה
+  const published = await DataService.getItem(`${prefix}_${tableId}_week${week}_year${year}_published`);
+  if (!published || !sameText(published[cellKey])) return null;
+  // 2. הבקשה קודם: אם אי אפשר לשמור אותה, לא נוגעים בטבלאות המנהל. בקשה מאושרת קיימת לאותו שיבוץ (מניסיון קודם) משמשת שוב
+  const listKey = type === 'hadrag' ? getHadragRequestsKey(week, year) : getShekemRequestsKey(week, year);
+  const list = await _readListStrict(listKey);
+  if (!list) return null;
+  const unit = PAGE_UNIT_MAP[page] || 'bg-esuk';
+  const startTime = rowIndexToTime(info.startRow), endTime = rowIndexToTime(info.startRow + info.span);
+  let request = list.find(r => r.unit === unit && r.status === 'approved' && r.day === info.day && r.startTime === startTime
+    && r.endTime === endTime && String(r.text || '').trim() === String(info.text || '').trim() && (type !== 'hadrag' || r.facility === info.facility));
+  if (!request) {
+    request = {
+      id: 'a' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), text: info.text, day: info.day,
+      startTime, endTime, unit, unitName: PAGE_UNIT_NAMES[page] || '', status: 'approved'
+    };
+    if (type === 'hadrag') request.facility = info.facility;
+    list.push(request);
+    if (!(await DataService.setItem(listKey, list))) {
+      // הכתיבה לשרת נכשלה והבקשה נשארה בתור הניסיונות החוזרים - מבטלים אותה, אחרת תופיע בשרת בלי קישור לשיבוץ
+      await DataService.setItem(listKey, list.filter(r => r.id !== request.id));
+      return null;
+    }
+  }
+  // 3. קושרים את התאים (מפורסם וטיוטה) לבקשה
+  for (const suffix of ['_published', '']) {
+    const key = `${prefix}_${tableId}_week${week}_year${year}${suffix}`;
+    const data = await DataService.getItem(key);
+    if (!data || !sameText(data[cellKey])) continue;
+    data[cellKey].reqId = request.id;
+    await DataService.setItem(key, data);
+  }
+  unitOwnLive[type].add(request.id);
+  return request.id;
+}
+
+/** ביטול שיבוץ מאושר (נכנס לתוקף בשמירה) */
+async function cancelApprovedBooking(type, info) {
+  if (!info || !_unitCanEditHere()) return;
+  if (!confirm(`לבטל את השיבוץ המאושר "${info.text}" (${_bookingLabel(type, info)})?\n\nהמשבצת תתפנה והמנהל יקבל הודעה. הביטול נכנס לתוקף בלחיצה על "שמור ומוכן לייבוא".`)) return;
+  if (info.manual) {
+    const id = await _adoptManualBooking(type, info);
+    if (!id) { alert('לא ניתן לבטל את השיבוץ כרגע: השיבוץ השתנה אצל המנהל, או שאין חיבור לשרת. רענן את העמוד ונסה שוב.'); await paintUnitRequestGrid(type); return; }
+    info = Object.assign({}, info, { reqId: id, manual: false });
+  }
+  const stagedArr = type === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks;
+  const i = stagedArr.findIndex(b => b.reqId === info.reqId);
+  if (i >= 0) stagedArr.splice(i, 1);
+  if (!unitCancelled[type].some(e => e.reqId === info.reqId)) {
+    unitCancelled[type].push({ reqId: info.reqId, removed: true, text: info.text, facility: info.facility, day: info.day, startRow: info.startRow, span: info.span });
+  }
+  await paintUnitRequestGrid(type);
+  if (typeof _recordUndoChangeImmediate === 'function') _recordUndoChangeImmediate();
+}
+
+/* בקשות שהיחידה ביטלה בשבוע: אם מסך המנהל היה מאחור וכתב בחזרה את ההצבה שלהן, autoPlaceRequests מסיר אותה */
+function _cancelledReqKey(type, week, year) { return `${type}CancelledRequests_week${week}_year${year}`; }
+
+/* מקומות שיחידה שחררה (הזיזה/ביטלה שיבוץ מאושר): מסך מנהל שהיה מאחור (למשל באמצע הקלדה) יכול לכתוב את השיבוץ הישן בחזרה
+   בלי הקישור לבקשה. autoPlaceRequests מנקה אותו לפי מקום וטקסט - רק תוך כמה דקות מהשחרור, כדי לא למחוק שיבוץ שהמנהל
+   הקליד שוב בכוונה */
+const RELEASED_PLACES_MS = 5 * 60 * 1000;
+function _releasedPlacesKey(type, week, year) { return `${type}ReleasedPlaces_week${week}_year${year}`; }
+/** מנקה מטיוטת המנהל שיבוצים ישנים שמסך ישן כתב בחזרה (ראו RELEASED_PLACES_MS) */
+async function _clearReleasedPlacesInDraft(type, week, year) {
+  const list = await DataService.getItem(_releasedPlacesKey(type, week, year));
+  const now = Date.now();
+  const places = (Array.isArray(list) ? list : []).filter(x => x && now - x.at < RELEASED_PLACES_MS);
+  if (!places.length) return;
+  for (const tableId of _platoonTableIds(type)) {
+    const key = `${_platoonDataKeyPrefix(type)}_${tableId}_week${week}_year${year}`;
+    const data = await DataService.getItem(key);
+    if (!data) continue;
+    let changed = false;
+    places.forEach(place => {
+      if (tableId !== (type === 'hadrag' ? 'body-' + place.facility : 'body-shekem')) return;
+      const cell = data[`${place.startRow}_${place.day}`];
+      if (!cell || cell.reqId || String(cell.val || '').trim() !== place.text) return;
+      const span = Math.max(1, cell.span || 1);
+      for (let i = 0; i < span; i++) data[`${place.startRow + i}_${place.day}`] = { val: '', span: 1, disp: '', classes: [], reqId: null };
+      changed = true;
+    });
+    if (changed) await DataService.setItem(key, data);
+  }
+}
+async function _recordReleasedPlaces(type, places, week, year) {
+  const fresh = (places || []).filter(p => p && String(p.text || '').trim());
+  if (!fresh.length) return;
+  const key = _releasedPlacesKey(type, week, year);
+  const list = await DataService.getItem(key);
+  if (_readFailedStrict(key)) return;
+  const now = Date.now();
+  const kept = (Array.isArray(list) ? list : []).filter(x => x && now - x.at < RELEASED_PLACES_MS);
+  fresh.forEach(p => kept.push({ facility: p.facility || null, day: p.day, startRow: p.startRow, text: String(p.text).trim(), at: now }));
+  await DataService.setItem(key, kept);
+}
+async function _recordCancelledRequests(type, ids, week, year) {
+  if (!ids || !ids.length) return;
+  const key = _cancelledReqKey(type, week, year);
+  const list = await DataService.getItem(key);
+  if (_readFailedStrict(key)) return;
+  await DataService.setItem(key, Array.from(new Set((Array.isArray(list) ? list : []).concat(ids))));
+}
+
+/** מסירה את ההצבות של בקשות נתונות מטבלאות חדר"ג/שק"ם (טיוטה + מפורסם) ומרשימות ההתנגשויות */
+async function releaseRequestPlacements(type, ids, week, year, locations) {
+  if (!ids || !ids.size) return;
+  for (const tableId of _platoonTableIds(type)) {
+    for (const suffix of ['', '_published']) {
+      const key = `${_platoonDataKeyPrefix(type)}_${tableId}_week${week}_year${year}${suffix}`;
+      const data = await DataService.getItem(key);
+      if (_readFailedStrict(key)) continue;
+      let changed = !!data && _clearPlacements(data, c => ids.has(c.reqId));
+      // מסך מנהל ישן יכול היה לכתוב את השיבוץ הישן בחזרה בלי הקישור לבקשה - מנקים גם לפי המקום והטקסט
+      (locations || []).forEach(loc => {
+        if (!data || tableId !== (type === 'hadrag' ? 'body-' + loc.facility : 'body-shekem')) return;
+        const cell = data[`${loc.startRow}_${loc.day}`];
+        if (!cell || cell.reqId || String(cell.val || '').trim() !== String(loc.text || '').trim() || !String(loc.text || '').trim()) return;
+        const span = Math.max(1, cell.span || 1);
+        for (let i = 0; i < span; i++) data[`${loc.startRow + i}_${loc.day}`] = { val: '', span: 1, disp: '', classes: [], reqId: null };
+        changed = true;
+      });
+      if (changed) await DataService.setItem(key, data);
+    }
+    const stackedKey = `${_platoonStackedKeyPrefix(type)}_${tableId}_week${week}_year${year}`;
+    const stacked = await DataService.getItem(stackedKey);
+    if (Array.isArray(stacked) && stacked.some(x => x && ids.has(x.reqId))) {
+      await DataService.setItem(stackedKey, stacked.filter(x => !(x && ids.has(x.reqId))));
+    }
+  }
+}
+
+/** מרוקנת בטבלה (אובייקט "שורה_יום") את כל הבלוקים שמקיימים test, כולל התאים שמכוסים בהם. מחזירה true אם נמחק משהו. */
+function _clearPlacements(data, test) {
+  let changed = false;
+  Object.keys(data).forEach(k => {
+    const c = data[k];
+    if (!c || !c.reqId || !test(c, k)) return;
+    const m = /^(\d+)_(\d+)$/.exec(k);
+    if (!m) return;
+    const r = +m[1], col = +m[2], span = Math.max(1, c.span || 1);
+    for (let i = 0; i < span; i++) data[`${r + i}_${col}`] = { val: '', span: 1, disp: '', classes: [], reqId: null };
+    changed = true;
+  });
+  return changed;
+}
+
+/** ✕ ברשימת הבקשות של היחידה: אם הבקשה כבר שובצה - גם משחררת את המשבצת בטבלאות המנהל */
+async function unitDeleteListedRequest(type, id) {
+  if (!_unitCanEditHere()) return;
+  const week = currentWeek, year = currentYear;
+  const list = await (type === 'hadrag' ? loadHadragRequests : loadShekemRequests)(week, year);
+  const req = list.find(r => r.id === id);
+  if (!req) return;
+  const wasApproved = req.status === 'approved' || unitOwnLive[type].has(id);
+  const startRow = timeToRowIndex(req.startTime);
+  const info = { facility: req.facility, day: req.day, startRow, span: Math.max(1, timeToRowIndex(req.endTime) - startRow) };
+  if (wasApproved && !confirm(`לבטל את השיבוץ המאושר "${req.text}" (${_bookingLabel(type, info)})?\n\nהמשבצת תתפנה והמנהל יקבל הודעה.`)) return;
+  const releaseNav = _lockWeekNav();
+  try {
+    await _recordCancelledRequests(type, [id], week, year);
+    await releaseRequestPlacements(type, new Set([id]), week, year);
+    unitCancelled[type] = unitCancelled[type].filter(e => e.reqId !== id);
+    const stagedArr = type === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks;
+    const i = stagedArr.findIndex(b => b.reqId === id);
+    if (i >= 0) stagedArr.splice(i, 1);
+    _persistUnitStagedDraft(type);
+    await (type === 'hadrag' ? deleteHadragRequest : deleteShekemRequest)(id);
+    if (wasApproved && typeof addNotification === 'function') {
+      addNotification(`🗑️ ${req.unitName || 'יחידה'} ביטלה שיבוץ מאושר: "${req.text}" (${_bookingLabel(type, info)}), שבוע ${week}`, 'unit-ready');
+    }
+  } finally { releaseNav(); }
+}
+
+/** מזהה קבוע לבלוק חדש - הטיוטה משותפת לכל משתמשי היחידה, ובלי מזהה אותו בלוק היה נשלח פעם מכל אחד */
+function _newDraftId() { return 'n' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+
+function _requestSignature(type, facility, day, startTime, endTime, text) {
+  return JSON.stringify([type === 'hadrag' ? facility : null, day, startTime, endTime, String(text || '').trim()]);
+}
+
+/** מוסיפה בקשה חדשה מבלוק ממתין - אלא אם משתמש אחר כבר שלח את אותו בלוק (או ביטל אותו מאז) */
+function _addNewRequest(type, requests, cancelledIds, block, i) {
+  const startTime = rowIndexToTime(block.startRow);
+  const endTime = rowIndexToTime(block.startRow + block.span);
+  const id = block.draftId || (Date.now().toString(36) + i);
+  const signature = _requestSignature(type, block.facility, block.day, startTime, endTime, block.text);
+  const existing = requests.find(r => r.id === id);
+  if (existing) {
+    // כבר נשלח. מעדכנים רק אם המשתמש הזה ערך את הבלוק בעצמו, ומאז השליחה אף אחד לא שינה את הבקשה
+    const untouched = existing.submitted === _requestSignature(type, existing.facility, existing.day, existing.startTime, existing.endTime, existing.text);
+    if (block._localEdit && untouched && existing.submitted !== signature) {
+      Object.assign(existing, { day: block.day, startTime, endTime, text: block.text.trim(), status: 'pending', submitted: signature });
+      if (type === 'hadrag') existing.facility = block.facility;
+    }
+    return;
+  }
+  if (cancelledIds.includes(id)) return;
+  const request = { id, text: block.text.trim(), day: block.day, startTime, endTime, unit: block.unitClass, unitName: block.unitName, status: 'pending', submitted: signature };
+  if (type === 'hadrag') request.facility = block.facility;
+  requests.push(request);
+}
+
+/**
+ * מחילה את שינויי הגריד של היחידה על רשימת הבקשות, ומשחררת הצבות ישנות של בקשות שהועברו/שונו/בוטלו.
+ * בקשה שהשתנתה חוזרת ל-'pending' (ממתינה לאישור המנהל). נקראת מ-commit*StagedBlocks.
+ */
+async function _applyUnitGridChanges(type, requests, week, year) {
+  const stagedArr = type === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks;
+  const release = new Set();
+  const notes = [];
+  stagedArr.forEach(block => {
+    if (!block.reqId) return;
+    const existing = requests.find(r => r.id === block.reqId);
+    if (!existing) return;
+    const startTime = rowIndexToTime(block.startRow);
+    const endTime = rowIndexToTime(block.startRow + block.span);
+    const text = block.text.trim();
+    const changed = existing.day !== block.day || existing.startTime !== startTime || existing.endTime !== endTime
+      || String(existing.text || '') !== text || (type === 'hadrag' && existing.facility !== block.facility);
+    // בלוק שהמשתמש לא נגע בו לא נשמר - המסך שלו יכול להיות ישן, ובינתיים מישהו אחר העביר את הבקשה
+    if (!block.fromApproved && (!block.dirty || !changed)) return;
+    if (block.fromApproved && !changed && existing.status === 'pending') return;   // ההעברה כבר נשמרה
+    if (block.fromApproved || existing.status === 'approved') {
+      notes.push(`🔁 ${block.unitName || existing.unitName || 'יחידה'} העבירה שיבוץ מאושר: "${text}" אל ${_bookingLabel(type, block)} - ממתין לאישורך, שבוע ${week}`);
+    }
+    release.add(block.reqId);
+    existing.status = 'pending';
+    if (type === 'hadrag') existing.facility = block.facility;
+    existing.day = block.day;
+    existing.startTime = startTime;
+    existing.endTime = endTime;
+    existing.text = text;
+  });
+  unitCancelled[type].forEach(c => {
+    const existing = requests.find(r => r.id === c.reqId);
+    if (!existing) return;
+    notes.push(`🗑️ ${existing.unitName || 'יחידה'} ביטלה שיבוץ מאושר: "${existing.text}" (${_bookingLabel(type, c)}), שבוע ${week}`);
+    release.add(c.reqId);
+    requests = requests.filter(r => r.id !== c.reqId);
+  });
+  await _recordCancelledRequests(type, unitCancelled[type].map(c => c.reqId), week, year);
+  // קודם משחררים את המשבצות, ורק אז שומרים את הבקשות (כך שיבוץ אוטומטי אצל המנהל לא יראה את ההצבה הישנה כתקפה)
+  const oldPlaces = stagedArr.filter(b => b.fromApproved && b.orig).map(b => b.orig)
+    .concat(unitCancelled[type].map(c => ({ facility: c.facility, day: c.day, startRow: c.startRow, text: c.text })));
+  await _recordReleasedPlaces(type, oldPlaces, week, year);
+  await releaseRequestPlacements(type, release, week, year, oldPlaces);
+  return { requests, notes, released: release.size };
+}
+
 /**
  * מאפסת את כל תאי הגריד (td.req-cell) חזרה למצב "ריק" נקי - בלי להרוס ולבנות מחדש את
  * שלד הטבלה (36 השורות/288 התאים) עצמו. משמשת את buildReqTableBody במקום innerHTML
@@ -4738,6 +7284,7 @@ function resetReqTableBody(tbody) {
     cell.rowSpan = 1;
     cell.style.display = '';
     delete cell.dataset.stagedIdx;
+    cell._ownApproved = null;
     while (cell.firstChild) cell.removeChild(cell.firstChild);
   });
 }
@@ -4763,6 +7310,22 @@ function buildReqTableBody(tbody) {
     html += `</tr>`;
   }
   tbody.innerHTML = html;
+}
+
+/** שיבוץ מאושר של היחידה עצמה - עם ידית העברה (⠿) וביטול (✕) */
+function _markOwnApproved(cell, info) {
+  cell.classList.add('own-approved');
+  cell._ownApproved = info;
+  const handle = document.createElement('span');
+  handle.className = 'own-drag-handle';
+  handle.textContent = '⠿';
+  handle.title = 'גרור להעברת השיבוץ המאושר - הוא יחזור למנהל לאישור';
+  const del = document.createElement('span');
+  del.className = 'own-delete-icon';
+  del.textContent = '✕';
+  del.title = 'בטל שיבוץ מאושר';
+  cell.appendChild(handle);
+  cell.appendChild(del);
 }
 
 /** מציירת בלוק מאושר (קריאה בלבד) - טקסט דרך textContent, בטוח מ-XSS. */
@@ -4811,7 +7374,20 @@ function paintPendingBlock(tbody, block, idx) {
   cell.rowSpan = block.span;
   cell.classList.add('pending-block', block.unitClass || 'bg-esuk');
   cell.dataset.stagedIdx = String(idx);
+  _appendPendingParts(cell, tbody, block, idx);
 
+  for (let r = block.startRow + 1; r < block.startRow + block.span; r++) {
+    const covered = tbody.querySelector(`td.req-cell[data-row="${r}"][data-col="${block.day}"]`);
+    if (covered) covered.style.display = 'none';
+  }
+}
+
+/**
+ * בונה את חלקי הבלוק הממתין (ידית גרירה, ✕ מחיקה, ידית שינוי משך, תיבת טקסט) בתוך host - תא הגריד
+ * (td.req-cell) או שכבת התנגשות (div.req-lane-block, ראו paintConflictLaneBlock). משותפת לשניהם
+ * כדי שההתנהגות (עריכת טקסט, גרירה, מחיקה, שינוי משך) תהיה זהה בדיוק.
+ */
+function _appendPendingParts(cell, tbody, block, idx) {
   const handle = document.createElement('span');
   handle.className = 'req-drag-handle';
   handle.textContent = '⠿';
@@ -4833,9 +7409,17 @@ function paintPendingBlock(tbody, block, idx) {
   ta.placeholder = 'פרטי הבקשה...';
   ta.value = block.text || '';
   ta.dataset.stagedIdx = String(idx);
+  ta.addEventListener('blur', () => {
+    const blurType = tbody.id.includes('shekem') ? 'shekem' : 'hadrag';
+    if (isColumnMode()) { _persistUnitStagedDraft(blurType); _columnAutoCommitSoon(blurType); }
+  });
   ta.addEventListener('input', () => {
-    block.text = ta.value;
-    block.dirty = true;
+    // רענון אוטומטי יכול להחליף את מערך הבלוקים בזיכרון באובייקטים חדשים בזמן שהתיבה הזו עדיין על המסך: הטקסט נכתב
+    // לבלוק הנוכחי באותו מזהה (ולא רק לאובייקט שהתיבה נוצרה איתו), אחרת הוא נראה על המסך אבל לא נשמר
+    const liveType = tbody.id.includes('shekem') ? 'shekem' : 'hadrag';
+    const live = (liveType === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks)
+      .find(x => (block.reqId && x.reqId === block.reqId) || (block.draftId && x.draftId === block.draftId));
+    [block, live].forEach(x => { if (x) { x.text = ta.value; x.dirty = true; x._localEdit = true; } });
     if (typeof updateGlobalExportButtonStatus === 'function') updateGlobalExportButtonStatus();
     // רישום מדורג (לא מיידי) - כמו הקלדה בתאי הגריד של המנהל (generateTimeSlots) - כדי
     // שכל תו לא ייצור צעד ביטול נפרד, אבל Ctrl+Z עדיין יחזיר טקסט שהוקלד ולא רק פעולות בדידות.
@@ -4855,11 +7439,41 @@ function paintPendingBlock(tbody, block, idx) {
   cell.appendChild(del);
   cell.appendChild(resizeHandle);
   cell.appendChild(ta);
+}
 
-  for (let r = block.startRow + 1; r < block.startRow + block.span; r++) {
-    const covered = tbody.querySelector(`td.req-cell[data-row="${r}"][data-col="${block.day}"]`);
-    if (covered) covered.style.display = 'none';
-  }
+/** גוף הטבלה (tbody) של אלמנט בגריד הבקשות - גם עבור שכבת התנגשות שיושבת מחוץ ל-tbody. */
+function _reqBodyOf(el) {
+  if (!el || !el.closest) return null;
+  const tb = el.closest('tbody');
+  if (tb) return tb;
+  const lane = el.closest('.req-lane-block');
+  return lane ? document.getElementById(lane.dataset.tbodyId) : null;
+}
+
+/**
+ * מציירת בלוק ממתין שמתנגש (בשעות) עם שיבוץ קיים/חסום/בלוק אחר - בנתיב משלו בתוך עמודת היום (זה
+ * לצד זה, ראו _stackedAssignLanes/_platoonApplyLaneWidths), במקום על גבי אותם תאים. הבלוק ניתן
+ * לעריכה/גרירה/מחיקה בדיוק כמו בלוק ממתין רגיל.
+ */
+function paintConflictLaneBlock(host, table, tbody, block, idx, lane, nLanes) {
+  const tr = tbody.rows[block.startRow];
+  const lastTr = tbody.rows[Math.min(tbody.rows.length - 1, block.startRow + Math.max(1, block.span) - 1)];
+  const headerCell = table.querySelector('thead tr') ? table.querySelector('thead tr').children[block.day + 1] : null;
+  const timeCell = tr ? tr.firstElementChild : null, lastTime = lastTr ? lastTr.firstElementChild : null;
+  if (!timeCell || !lastTime || !headerCell) return;
+  const r0 = timeCell.getBoundingClientRect(), r1 = lastTime.getBoundingClientRect(), col = headerCell.getBoundingClientRect();
+  if (!r0.height || !col.width) return;
+
+  const div = document.createElement('div');
+  div.className = 'req-lane-block ' + (block.unitClass || 'bg-esuk');
+  div.dataset.stagedIdx = String(idx);
+  div.dataset.tbodyId = tbody.id;
+  div.dataset.lane = String(lane);
+  div.title = 'התנגשות זמנים עם שיבוץ אחר - גרור (⠿) למשבצת פנויה או מחק (✕)';
+  _appendPendingParts(div, tbody, block, idx);
+  const laneW = col.width / nLanes;
+  const right = col.right - lane * laneW;
+  _placeOverlayOnRect(host, div, { left: right - laneW, top: r0.top, width: laneW, height: r1.bottom - r0.top });
 }
 
 /**
@@ -4868,7 +7482,82 @@ function paintPendingBlock(tbody, block, idx) {
  * יצירה/הזזה/מחיקה של בלוק ממתין, בלי לאבד בלוקים שעדיין לא נשמרו.
  * @param {'hadrag'|'shekem'} type
  */
+/**
+ * משתמש עם הרשאה לפי עמודה אין לו כפתור שמירה: בקשות חדר"ג/שק"ם שלו נשמרות אוטומטית (כבקשות של היחידה, ממתינות) ברגע
+ * שסיים להקליד או להזיז. "שמור ומוכן לייבוא" - ההפצה למנהל - נשאר למשתמש עם הרשאה כללית. בלוק בלי טקסט נשאר אצלו
+ * בלבד, כדי שלא יגיע לקבוצה ריק.
+ */
+let _columnCommitBusy = false;
+/* הבלוקים שהשמירה האוטומטית שומרת עכשיו. שאר הבלוקים (עוד בלי טקסט / שצוירו בזמן השמירה) נשארים ברשימה החיה, כך שהקלדה בהם
+   ממשיכה לעבוד ולא הולכת לאיבוד */
+const _commitSubset = { hadrag: null, shekem: null };
+const _columnCommitTimer = {};
+function _columnAutoCommitSoon(type) {
+  if (!isColumnMode()) return;
+  clearTimeout(_columnCommitTimer[type]);
+  const wy = _gridStateWeekKey();
+  _columnCommitTimer[type] = setTimeout(() => _columnAutoCommit(type, wy), 500);
+}
+
+async function _columnAutoCommit(type, scheduledFor) {
+  if (!isColumnMode() || _columnCommitBusy) return;
+  // עברו שבוע בינתיים: הבלוקים כבר בטיוטה של השבוע שלהם, ויישמרו כשיחזרו אליו (הציור שם מפעיל שמירה אוטומטית)
+  if (scheduledFor !== _gridStateWeekKey() || _gridStateFor[type] !== scheduledFor) return;
+  const active = document.activeElement;
+  if (active && active.tagName === 'TEXTAREA' && active.closest('tbody[id^="req-body-"]')) return;   // הסיום יפעיל שוב בעזיבת השדה
+  const week = currentWeek, year = currentYear;
+  const all = type === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks;
+  const hasText = (b) => !!(b.text && b.text.trim());
+  if (!all.some(b => hasText(b) && (!b.reqId || b.dirty))) return;
+  _columnCommitBusy = true;
+  let commitOk = false;
+  const releaseNav = _lockWeekNav();   // השמירה כותבת לפי "השבוע המוצג": אין מעבר שבוע באמצע
+  try {
+    const ready = all.filter(hasText);
+    _commitSubset[type] = ready;
+    _reqGridOpBusy++;
+    let ok;
+    try { ok = type === 'hadrag' ? await commitHadragStagedBlocks() : await commitShekemStagedBlocks(); } finally { _reqGridOpBusy--; _commitSubset[type] = null; }
+    if (week === currentWeek && year === currentYear) {
+      // בלוקים שהמשתמש צייר בזמן שהשמירה רצה (נוצרו אחרי שהרשימה אופסה בתחילתה) - נשמרים, אחרת הטעינה מחדש מוחקת אותם
+      // המערך הנוכחי ממשיך לקבל בלוקים חדשים גם בזמן שהטעינה מחדש מחכה לשרת - לוקחים ממנו רק אחריה
+      const liveArr = type === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks;
+      // המשתמש כבר מקליד בבלוק חדש: ציור מחדש של הגריד היה מחליף את השדה תחת ידיו ומאבד את מה שהקליד. מדלגים; הציור יקרה בשמירה הבאה (עזיבת השדה)
+      const act = document.activeElement;
+      if (act && act.tagName === 'TEXTAREA' && act.closest('tbody[id^="req-body-"]') && liveArr.some(b => !ready.includes(b))) {
+        commitOk = !!ok;
+        if (ok) setTimeout(() => _columnAutoCommitSoon(type), 0);   // הבלוק שמוקלד עכשיו יישמר כשיסיימו (העזיבה של השדה מפעילה את השמירה)
+        return;
+      }
+      await loadUnitRequestGridState(type);
+      const during = liveArr.filter(b => !ready.includes(b));
+      const now = type === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks;
+      // הבלוק החי (עם ההקלדה העדכנית) מחליף עותק שחזר מהטיוטה עם אותו מזהה
+      during.forEach(b => {
+        if (now.includes(b)) return;
+        if (b.draftId) { for (let i = now.length - 1; i >= 0; i--) if (now[i].draftId === b.draftId && !now[i].reqId) now.splice(i, 1); }
+        now.push(b);
+      });
+      _persistUnitStagedDraft(type);
+      await paintUnitRequestGrid(type);
+    }
+    if (!ok) console.warn('column auto save skipped');
+    commitOk = !!ok;
+  } finally {
+    releaseNav();
+    _columnCommitBusy = false;
+  }
+  // בלוקים שהוקלדו בזמן השמירה (הניסיון שלהם נדחה כי השמירה עוד רצה) - מתזמנים להם שמירה, אחרת היו מחכים לאירוע הבא
+  if (commitOk) _columnAutoCommitSoon(type);
+}
+
 async function paintUnitRequestGrid(type) {
+  // הבלוקים שבזיכרון הם של שבוע אחר (מעבר שבוע שהטעינה שלו עוד לא הסתיימה) - לא מציירים אותם בשבוע החדש
+  if (_gridStateFor[type] !== _gridStateWeekKey()) {
+    if (type === 'hadrag') hadragStagedBlocks = []; else shekemStagedBlocks = [];
+    unitCancelled[type] = [];
+  }
+  _columnAutoCommitSoon(type);
   const isHadrag = type === 'hadrag';
   const facilities = isHadrag ? Object.keys(HADRAG_FACILITY_NAMES) : ['shekem'];
   const stagedArr = isHadrag ? hadragStagedBlocks : shekemStagedBlocks;
@@ -4884,17 +7573,32 @@ async function paintUnitRequestGrid(type) {
   // הרינדור הקודם באותו טעינת-עמוד - בלי זה גריד הבקשות של היחידה "נעלם ומופיע" בכל מחזור
   // רענון אוטומטי (כל כמה שניות) גם כשלא השתנה כלום (אפיון QA: "מרצד") - אותה תבנית בדיוק
   // כמו _renderDataChanged ב-loadHadragTables/loadShekemTables.
-  if (!_renderDataChanged('unitReqGrid_' + type, { published: publishedByFacility, staged: stagedArr })) {
+  // נראות הטבלאות ורוחב החלון הם חלק מהחתימה: מעבר ללשונית (הטבלה הייתה מוסתרת) או שינוי גודל חלון
+  // ממקם מחדש את שכבות ההתנגשות
+  const visSig = facilities.map(f => { const tb = document.getElementById('req-body-' + f); const t = tb && tb.closest('table'); return !!(t && t.getClientRects().length); });
+  const canEditHere = _unitCanEditHere();
+  if (!_renderDataChanged('unitReqGrid_' + type, { published: publishedByFacility, staged: stagedArr, cancelled: unitCancelled[type], own: Array.from(unitOwnLive[type]), stale: Array.from(unitStaleLive[type]), canEdit: canEditHere, vis: visSig, vw: window.innerWidth })) {
     if (typeof updateGlobalExportButtonStatus === 'function') updateGlobalExportButtonStatus();
     return;
   }
 
   _persistUnitStagedDraft(type);
 
+  const released = _releasedReqIds(type);
+  const pageUnitClass = PAGE_UNIT_MAP[window.location.pathname.split('/').pop()];
+
+  // תפוסה בגריד המפורסם לכל מתקן/יום: [[התחלה, סוף], ...] - לזיהוי בלוקים ממתינים שמתנגשים
+  const occByFacility = {};
+  document.querySelectorAll('.req-lane-block').forEach(el => {
+    const tb = document.getElementById(el.dataset.tbodyId);
+    if (tb && facilities.some(f => tb.id === 'req-body-' + f)) el.remove();
+  });
+
   for (const facility of facilities) {
     const tbody = document.getElementById('req-body-' + facility);
     if (!tbody) continue;
     buildReqTableBody(tbody);
+    const occ = occByFacility[facility] = {};
 
     const published = publishedByFacility[facility];
     if (!published) continue;
@@ -4903,6 +7607,8 @@ async function paintUnitRequestGrid(type) {
       for (let r = 0; r < 36; r++) {
         const cellData = published[`${r}_${c}`];
         if (!cellData) continue;
+        // שיבוץ שהיחידה העבירה/ביטלה (או שחזר להמתנה) - לא מוצג ולא תופס מקום
+        if (cellData.reqId && released.has(cellData.reqId)) { r += ((cellData.span || 1) - 1); continue; }
         // משבצת "חסומה" (bg-blocked) מוצגת ונחשבת תפוסה גם בלי טקסט בכלל - הסימון של המנהל
         // הוא-הוא החסימה, לא תוכן התא (ראו paintBlockedCell/reqGridHasConflict).
         const isBlocked = (cellData.classes || []).includes('bg-blocked');
@@ -4910,22 +7616,57 @@ async function paintUnitRequestGrid(type) {
         if (isBlocked) {
           const span = cellData.span || 1;
           paintBlockedCell(tbody, c, r, span, cellData.val);
+          (occ[c] = occ[c] || []).push([r, r + span - 1]);
           r += (span - 1);
         } else if (hasText) {
           const span = cellData.span || 1;
           const unitClasses = (cellData.classes || []).filter(cls => UNIT_BG_MAP[cls]);
           paintApprovedBlock(tbody, c, r, span, cellData.val, unitClasses.length ? unitClasses : ['bg-esuk']);
+          // שיבוץ בצבע של היחידה: אם נוצר מבקשה שלה - מקושר אליה. שיבוץ שהמנהל הקליד בעצמו (בלי בקשה) נחשב שלה
+          // לפי הצבע, ומקושר לבקשה (מאושרת) ברגע שמזיזים או מבטלים אותו (_adoptManualBooking)
+          const ownByRequest = cellData.reqId && unitOwnLive[type].has(cellData.reqId);
+          if (canEditHere && pageUnitClass && unitClasses.includes(pageUnitClass) && (ownByRequest || !cellData.reqId)) {
+            const own = tbody.querySelector(`td.req-cell[data-row="${r}"][data-col="${c}"]`);
+            if (own) _markOwnApproved(own, { reqId: cellData.reqId || null, manual: !cellData.reqId, facility: isHadrag ? facility : null, day: c, startRow: r, span, text: cellData.val });
+          }
+          (occ[c] = occ[c] || []).push([r, r + span - 1]);
           r += (span - 1);
         }
       }
     }
   }
 
+  // בלוק ממתין שלא מתנגש - תא רגיל בגריד. בלוק שמתנגש (בשעות) עם שיבוץ מפורסם/חסום/בלוק אחר מוצג
+  // בנתיב משלו לצד השיבוץ (עמודת היום מתרחבת) - ראו paintConflictLaneBlock.
+  const laneItems = {};
   stagedArr.forEach((block, idx) => {
     const facility = isHadrag ? block.facility : 'shekem';
     const tbody = document.getElementById('req-body-' + facility);
-    if (tbody) paintPendingBlock(tbody, block, idx);
+    if (!tbody) return;
+    const occ = occByFacility[facility] = occByFacility[facility] || {};
+    const list = occ[block.day] = occ[block.day] || [];
+    const s0 = block.startRow, e0 = block.startRow + block.span - 1;
+    if (list.some(([a, b]) => s0 <= b && a <= e0)) {
+      (laneItems[facility] = laneItems[facility] || []).push({ idx, block });
+    } else {
+      list.push([s0, e0]);
+      paintPendingBlock(tbody, block, idx);
+    }
   });
+
+  for (const facility of facilities) {
+    const tbody = document.getElementById('req-body-' + facility);
+    const table = tbody ? tbody.closest('table') : null;
+    if (!table) continue;
+    const items = laneItems[facility] || [];
+    const { lanes, perDay } = _stackedAssignLanes(items.map(i => i.block));
+    _platoonApplyLaneWidths(table, perDay);
+    _renderLaneGridLines(table, perDay);
+    if (!items.length || !table.getClientRects().length) continue;
+    const host = table.closest('.req-facility-wrapper') || table.parentElement;
+    if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+    items.forEach((it, k) => paintConflictLaneBlock(host, table, tbody, it.block, it.idx, lanes[k], perDay[it.block.day] || 1));
+  }
 
   // אין כפתור "שמור בקשות" ייעודי לצבוע - מצב "יש שינויים שלא נשמרו" (block.dirty/reqId חסר)
   // נבדק כחלק מ-hasUnitPendingChanges, שכבר קובע את הצבע (אדום/ירוק) של הכפתור הכללי
@@ -4940,15 +7681,22 @@ async function paintUnitRequestGrid(type) {
  * @param {'hadrag'|'shekem'} type
  */
 async function loadUnitRequestGridState(type) {
+  if (_reqGridOpBusy) return;
   const isHadrag = type === 'hadrag';
   const currentPage = window.location.pathname.split('/').pop();
   const unitClass = PAGE_UNIT_MAP[currentPage] || 'bg-esuk';
   const unitName = PAGE_UNIT_NAMES[currentPage] || 'בא"ח איסו"ק';
   const reqWeek = currentWeek, reqYear = currentYear;
+  const commitEpoch = _unitCommitEpoch;
 
   const allRequests = isHadrag
     ? await loadHadragRequests(reqWeek, reqYear)
     : await loadShekemRequests(reqWeek, reqYear);
+  if (_readFailedStrict(isHadrag ? getHadragRequestsKey(reqWeek, reqYear) : getShekemRequestsKey(reqWeek, reqYear))) {
+    if (typeof _flashNavNotice === 'function') _flashNavNotice('לא ניתן לטעון את הבקשות מהשרת כרגע. הנתונים שלך לא נמחקו - הטעינה תנוסה שוב.');
+    await paintUnitRequestGrid(type);   // לפחות שלד הגריד, כדי שהעמוד לא יהיה ריק (שמירה נחסמת עד שהקריאה תצליח)
+    return;
+  }
 
   // אם כבר עברו לשבוע/שנה אחרים בזמן שהבקשה הזו הייתה באוויר - זורקים את התוצאה, בלי לדרוס
   // את hadragStagedBlocks/shekemStagedBlocks בנתונים של שבוע לא-רלוונטי (ראו הערה מפורטת
@@ -4963,17 +7711,19 @@ async function loadUnitRequestGridState(type) {
   // היה "נעלם" מהתצוגה של היחידה בפער הזמן שבין המיקום האוטומטי לבין ההפצה בפועל (אפיון QA:
   // "כפתור שמור ומוכן לייבוא לא עובד" - זה בדיוק מה שנראה למשתמש). המקור האמיתי הוא: האם
   // התא בגריד ה-*_published מכיל reqId שתואם לבקשה הזו.
-  const publishedCache = {};
-  const own = [];
-  for (const r of ownAll) {
-    const dataTableId = isHadrag ? ('body-' + r.facility) : 'body-shekem';
-    if (!(dataTableId in publishedCache)) {
-      const pubKey = `${isHadrag ? 'hadragData' : 'shekemData'}_${dataTableId}_week${reqWeek}_year${reqYear}_published`;
-      publishedCache[dataTableId] = (await fetchTableData(pubKey)) || {};
-    }
-    const isLive = Object.values(publishedCache[dataTableId]).some(c => c && c.reqId === r.id);
-    if (!isLive) own.push(r);
+  // בודקים בכל המתקנים (המנהל יכול להעביר שיבוץ למתקן אחר)
+  const liveIds = new Set();
+  for (const tableId of _platoonTableIds(type)) {
+    const pubKey = `${isHadrag ? 'hadragData' : 'shekemData'}_${tableId}_week${reqWeek}_year${reqYear}_published`;
+    const pub = (await fetchTableData(pubKey)) || {};
+    Object.values(pub).forEach(c => { if (c && c.reqId) liveIds.add(c.reqId); });
   }
+  const own = [], live = new Set(), staleLive = new Set();
+  ownAll.forEach(r => {
+    if (liveIds.has(r.id) && r.status !== 'pending') { live.add(r.id); return; }
+    if (liveIds.has(r.id)) staleLive.add(r.id);   // חזרה להמתנה (הועברה) - מוצגת כממתינה ולא כמאושרת
+    own.push(r);
+  });
   // שוב בדיקת שבוע/שנה - ה-fetch-ים למעלה יכלו לקחת זמן (אותה תבנית בדיוק כמו ב-loadTableData).
   if (reqWeek !== currentWeek || reqYear !== currentYear) return;
 
@@ -4997,9 +7747,42 @@ async function loadUnitRequestGridState(type) {
   // שמעבר לעמוד/שבוע אחר וחזרה לא ימחק אותם, ומוחזרים כאן לגריד.
   const draftBlocks = await loadUnitStagedDraft(type, unitClass, reqWeek, reqYear);
   if (reqWeek !== currentWeek || reqYear !== currentYear) return;
+  if (commitEpoch !== _unitCommitEpoch) return;   // נשמר בינתיים - הטעינה שאחרי השמירה תציג את המצב החדש
+  if (_reqGridOpBusy) return;   // התחילה גרירה/הדבקה בזמן הטעינה: התוצאה שלה ישנה ודורסת בלוק חדש שעוד לא נשמר
 
-  if (isHadrag) hadragStagedBlocks = [...staged, ...draftBlocks];
-  else shekemStagedBlocks = [...staged, ...draftBlocks];
+  // הטיוטה כוללת: בלוקים חדשים, שינויים שלא נשמרו בבקשות קיימות (כולל העברה של שיבוץ מאושר) וביטולים
+  const known = new Set(ownAll.map(r => r.id));
+  const merged = staged.slice();
+  const cancelled = [];
+  draftBlocks.forEach(d => {
+    if (!d) return;
+    if (d.reqId && !known.has(d.reqId)) return;   // הבקשה כבר לא קיימת
+    if (!d.reqId && d.draftId && known.has(d.draftId)) return;   // כבר נשלח כבקשה
+    const i = d.reqId ? merged.findIndex(b => b.reqId === d.reqId) : -1;
+    if (d.removed) { cancelled.push(d); if (i >= 0) merged.splice(i, 1); return; }
+    if (d.reqId) {
+      const req = ownAll.find(r => r.id === d.reqId);
+      const sameAsSaved = req && req.day === d.day && req.startTime === rowIndexToTime(d.startRow)
+        && req.endTime === rowIndexToTime(d.startRow + d.span) && String(req.text || '') === String(d.text || '').trim()
+        && (!isHadrag || req.facility === d.facility);
+      if (sameAsSaved && req.status === 'pending') return;   // השינוי כבר נשמר
+    }
+    if (i >= 0) merged[i] = d; else merged.push(d);
+  });
+  // בלוק חדש שצויר ועוד לא נכנס לטיוטה (עוד לא עזבו את השדה) קיים רק בזיכרון: טעינה מחדש שמחליפה את המערך הייתה מוחקת אותו
+  if (_gridStateFor[type] === reqWeek + '_' + reqYear) {
+    (isHadrag ? hadragStagedBlocks : shekemStagedBlocks).forEach(b => {
+      if (b && !b.reqId && b.draftId && !known.has(b.draftId) && !merged.some(m => m.draftId === b.draftId)
+        && !cancelled.some(c => c.draftId === b.draftId)) merged.push(b);
+    });
+  }
+  unitCancelled[type] = cancelled;
+  unitOwnLive[type] = live;
+  unitStaleLive[type] = staleLive;
+
+  if (isHadrag) hadragStagedBlocks = merged;
+  else shekemStagedBlocks = merged;
+  _gridStateFor[type] = reqWeek + '_' + reqYear;
 
   await paintUnitRequestGrid(type);
 }
@@ -5010,7 +7793,9 @@ async function loadUnitRequestGridState(type) {
  * מיד קודם לכן), ו-(2) בלוקים ממתינים אחרים של אותה יחידה (מונע שיבוץ-כפול-של-עצמך). לא
  * נוגעת בשדות רשומת בקשה קיימת - ראו ההערה ליד relinkGridRequestToCell.
  */
-async function reqGridHasConflict(type, facility, day, startRow, endRow, stagedArr, excludeIdx) {
+async function reqGridHasConflict(type, facility, day, startRow, endRow, stagedArr, excludeIdx, alsoIgnoreReqId) {
+  const ignore = _releasedReqIds(type);
+  if (alsoIgnoreReqId) ignore.add(alsoIgnoreReqId);
   const isHadrag = type === 'hadrag';
   const dataTableId = isHadrag ? ('body-' + facility) : 'body-shekem';
   const pubKey = `${isHadrag ? 'hadragData' : 'shekemData'}_${dataTableId}_week${currentWeek}_year${currentYear}_published`;
@@ -5018,6 +7803,7 @@ async function reqGridHasConflict(type, facility, day, startRow, endRow, stagedA
   if (published) {
     for (let r = 0; r < 36; r++) {
       const cellData = published[`${r}_${day}`];
+      if (cellData && cellData.reqId && ignore.has(cellData.reqId)) continue;
       // תא "חסום" (bg-blocked) נחשב תפוס גם בלי טקסט - ראו paintBlockedCell.
       const isBlocked = cellData && (cellData.classes || []).includes('bg-blocked');
       const hasText = cellData && cellData.val && String(cellData.val).trim() !== '';
@@ -5049,6 +7835,28 @@ function clearReqPreview(tbody) {
   tbody.querySelectorAll('.req-preview-cell').forEach(c => c.classList.remove('req-preview-cell'));
 }
 
+/** המשבצת (טבלה, יום, שורה) בגריד הבקשות מהסוג הנתון שנמצאת בנקודה על המסך; null מחוץ לגריד */
+function _reqSlotAtPoint(type, x, y) {
+  const bodies = Array.from(document.querySelectorAll('tbody[id^="req-body-"]'))
+    .filter(tb => (tb.id.includes('shekem') ? 'shekem' : 'hadrag') === type);
+  for (const tbody of bodies) {
+    const table = tbody.closest('table');
+    if (!table || !table.getClientRects().length || !table.tHead) continue;
+    const box = table.getBoundingClientRect();
+    if (x < box.left || x > box.right || y < box.top || y > box.bottom) continue;
+    const ths = table.tHead.rows[0].children;
+    let day = -1;
+    for (let i = 1; i < ths.length && i <= 7; i++) {
+      const r = ths[i].getBoundingClientRect();
+      if (x >= r.left && x <= r.right) { day = i - 1; break; }
+    }
+    const row = getRowIndexAtY(tbody, y);
+    if (day === -1 || row === -1) continue;
+    return { tbody, day, row };
+  }
+  return null;
+}
+
 /** מתחילה מצב שינוי-משך על בלוק ממתין נתון (idx במערך הבלוקים של tbody). */
 function startReqResize(tbody, idx) {
   if (!tbody || isNaN(idx)) return;
@@ -5068,17 +7876,33 @@ document.addEventListener('mousedown', function(e) {
   if (e.button !== 0) return;
   if (isReadOnlyMode()) return;
 
-  const resizeHandle = e.target.closest('td.req-cell .resize-handle');
+  if (e.target.closest('.own-delete-icon')) return;
+  const ownCell = e.target.closest('td.req-cell.own-approved');
+  if (ownCell) {
+    e.preventDefault();
+    const info = ownCell._ownApproved;
+    const tbody = ownCell.closest('tbody');
+    if (!info || !tbody) return;
+    const grabbed = getRowIndexAtY(tbody, e.clientY);
+    reqGridDragMode = 'move';
+    reqGridDragCtx = {
+      type: tbody.id.includes('shekem') ? 'shekem' : 'hadrag', tbody, movingIdx: -1, approved: info,
+      grabOffset: grabbed === -1 ? 0 : Math.max(0, Math.min(info.span - 1, grabbed - info.startRow))
+    };
+    return;
+  }
+
+  const resizeHandle = e.target.closest('td.req-cell .resize-handle, .req-lane-block .resize-handle');
   if (resizeHandle) {
     e.preventDefault();
-    startReqResize(resizeHandle.closest('tbody'), parseInt(resizeHandle.dataset.stagedIdx, 10));
+    startReqResize(_reqBodyOf(resizeHandle), parseInt(resizeHandle.dataset.stagedIdx, 10));
     return;
   }
 
   const handle = e.target.closest('.req-drag-handle');
   if (handle) {
     e.preventDefault();
-    const tbody = handle.closest('tbody');
+    const tbody = _reqBodyOf(handle);
     if (!tbody) return;
     const type = tbody.id.includes('shekem') ? 'shekem' : 'hadrag';
     reqGridDragMode = 'move';
@@ -5091,13 +7915,37 @@ document.addEventListener('mousedown', function(e) {
   // גיבוי: קליק בתוך אזור הבלוק (לא ב-textarea עצמו) בטווח 8px האחרונים מהקצה התחתון של
   // הבלוק נחשב תפיסה של נקודת שינוי-המשך, גם אם לא פגעו בדיוק בה - זה בדיוק מה שמאפשר
   // להקטין בלוק קצר (שורה אחת) שבו נקודת האחיזה כמעט חופפת לשאר התא.
-  const pendingCell = e.target.closest('td.req-cell.pending-block');
+  const pendingCell = e.target.closest('td.req-cell.pending-block, .req-lane-block');
   if (pendingCell) {
-    if (e.target.closest('textarea')) return;
+    const grabbedText = e.target.closest('textarea');
+    if (grabbedText) {
+      // שדה הטקסט ממלא את כל הבלוק: לחיצה על שדה שעוד לא בעריכה והזזת העכבר מזיזה את הבלוק (כמו אצל המנהל), ולחיצה
+      // בלי תנועה נכנסת לעריכה כרגיל
+      if (document.activeElement !== grabbedText) {
+        e.preventDefault();
+        reqGrabIntent = { ta: grabbedText, cell: pendingCell, x: e.clientX, y: e.clientY };
+      }
+      return;
+    }
     const rect = pendingCell.getBoundingClientRect();
     if (e.clientY >= rect.bottom - 8) {
       e.preventDefault();
-      startReqResize(pendingCell.closest('tbody'), parseInt(pendingCell.dataset.stagedIdx, 10));
+      startReqResize(_reqBodyOf(pendingCell), parseInt(pendingCell.dataset.stagedIdx, 10));
+      return;
+    }
+    // תפיסה בכל מקום בבלוק (מחוץ לשדה הטקסט) מזיזה אותו, כמו אצל המנהל; הנקודה שנתפסה נשארת מתחת לעכבר
+    const grabTbody = _reqBodyOf(pendingCell);
+    const grabIdx = parseInt(pendingCell.dataset.stagedIdx, 10);
+    const grabType = grabTbody && grabTbody.id.includes('shekem') ? 'shekem' : 'hadrag';
+    const grabBlock = (grabType === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks)[grabIdx];
+    if (grabTbody && grabBlock) {
+      e.preventDefault();
+      const grabbed = getRowIndexAtY(grabTbody, e.clientY);
+      reqGridDragMode = 'move';
+      reqGridDragCtx = {
+        type: grabType, tbody: grabTbody, movingIdx: grabIdx,
+        grabOffset: grabbed === -1 ? 0 : Math.max(0, Math.min(grabBlock.span - 1, grabbed - grabBlock.startRow))
+      };
     }
     return;
   }
@@ -5114,6 +7962,33 @@ document.addEventListener('mousedown', function(e) {
   reqGridDragCtx = { type, tbody, day: parseInt(cell.dataset.col, 10), startRow: row, currentRow: row };
   markReqPreview(tbody, reqGridDragCtx.day, row, 1);
 });
+
+let reqGrabIntent = null;
+
+document.addEventListener('mousemove', function(e) {
+  if (!reqGrabIntent) return;
+  if (!(e.buttons & 1)) { reqGrabIntent = null; return; }
+  if (Math.abs(e.clientX - reqGrabIntent.x) < 6 && Math.abs(e.clientY - reqGrabIntent.y) < 6) return;
+  const intent = reqGrabIntent;
+  reqGrabIntent = null;
+  const tbody = _reqBodyOf(intent.cell);
+  if (!tbody) return;
+  const type = tbody.id.includes('shekem') ? 'shekem' : 'hadrag';
+  const idx = parseInt(intent.cell.dataset.stagedIdx, 10);
+  const block = (type === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks)[idx];
+  if (!block) return;
+  const grabbed = getRowIndexAtY(tbody, intent.y);
+  reqGridDragMode = 'move';
+  reqGridDragCtx = { type, tbody, movingIdx: idx, grabOffset: grabbed === -1 ? 0 : Math.max(0, Math.min(block.span - 1, grabbed - block.startRow)) };
+});
+
+document.addEventListener('mouseup', function() {
+  if (!reqGrabIntent) return;
+  const ta = reqGrabIntent.ta;
+  reqGrabIntent = null;
+  ta.focus();
+  try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch (err) { /* ignore */ }
+}, true);
 
 // 2א. מהלך גרירת-יצירה (mouseover רגיל מספיק - תאים ריקים לעולם לא display:none).
 document.addEventListener('mouseover', function(e) {
@@ -5152,21 +8027,22 @@ document.addEventListener('mousemove', function(e) {
     ctx.currentEndRow = row;
     markReqPreview(ctx.tbody, block.day, block.startRow, row - block.startRow + 1);
   } else if (reqGridDragMode === 'move') {
-    const elAtPoint = document.elementFromPoint(e.clientX, e.clientY);
-    const cellAtPoint = elAtPoint ? elAtPoint.closest('td.req-cell') : null;
-    if (!cellAtPoint) return;
-    const tbody = cellAtPoint.closest('tbody');
-    if (!tbody || !tbody.id.startsWith('req-body-')) return;
-    const hoverType = tbody.id.includes('shekem') ? 'shekem' : 'hadrag';
-    if (hoverType !== ctx.type) return;
+    // איתור המשבצת לפי המיקום של העכבר (ולא לפי האלמנט שמתחתיו): תאים מאושרים/חסומים לא מקבלים אירועי עכבר,
+    // ולכן בגרירה מעליהם "נשאר" המיקום הקודם והשיבוץ היה נוחת בתא הפנוי האחרון שהעכבר עבר מעליו
+    const slot = _reqSlotAtPoint(ctx.type, e.clientX, e.clientY);
+    if (!slot) {   // מחוץ לגריד - שחרור שם לא מזיז כלום
+      if (ctx.previewTbody) clearReqPreview(ctx.previewTbody);
+      ctx.previewTbody = undefined; ctx.previewDay = undefined; ctx.previewStartRow = undefined;
+      return;
+    }
+    const tbody = slot.tbody;
 
     const stagedArr = ctx.type === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks;
-    const block = stagedArr[ctx.movingIdx];
+    const block = ctx.approved || stagedArr[ctx.movingIdx];
     if (!block) return;
-    const hoverCol = parseInt(cellAtPoint.dataset.col, 10);
-    const row = getRowIndexAtY(tbody, e.clientY);
-    if (row === -1) return;
-    let previewStart = Math.min(row, 36 - block.span);
+    const hoverCol = slot.day;
+    const row = slot.row;
+    let previewStart = Math.min(row - (ctx.grabOffset || 0), 36 - block.span);
     if (previewStart < 0) previewStart = 0;
     if (tbody === ctx.previewTbody && hoverCol === ctx.previewDay && previewStart === ctx.previewStartRow) return;
 
@@ -5181,7 +8057,8 @@ document.addEventListener('mousemove', function(e) {
 });
 
 // 3. סיום גרירה: בדיקת התנגשות מול הגריד המפורסם (טרי) ומול בלוקים ממתינים אחרים, ואז מימוש/ביטול
-async function finishReqGridDrag() {
+async function finishReqGridDrag() { return _gridOp(() => _finishReqGridDragImpl()); }
+async function _finishReqGridDragImpl() {
   if (!reqGridDragMode || !reqGridDragCtx) return;
   const mode = reqGridDragMode;
   const ctx = reqGridDragCtx;
@@ -5202,6 +8079,7 @@ async function finishReqGridDrag() {
       const currentPage = window.location.pathname.split('/').pop();
       stagedArr.push({
         reqId: null,
+        draftId: _newDraftId(),
         facility: ctx.type === 'hadrag' ? facility : null,
         day: ctx.day,
         startRow: ctx.startRow,
@@ -5232,12 +8110,15 @@ async function finishReqGridDrag() {
         } else {
           block.span = newSpan;
           block.dirty = true;
+          block._localEdit = true;
+          _revertIfBackToOriginal(stagedArr, ctx.resizingIdx);
           if (typeof _recordUndoChangeImmediate === 'function') _recordUndoChangeImmediate();
         }
       }
     }
     await paintUnitRequestGrid(ctx.type);
   } else if (mode === 'move') {
+    if (ctx.approved) { await _moveApprovedBooking(ctx); return; }
     const block = stagedArr[ctx.movingIdx];
     if (block && ctx.previewDay !== undefined && ctx.previewTbody) {
       const newFacility = ctx.type === 'hadrag' ? ctx.previewTbody.id.replace('req-body-', '') : null;
@@ -5249,6 +8130,8 @@ async function finishReqGridDrag() {
         block.day = ctx.previewDay;
         block.startRow = ctx.previewStartRow;
         block.dirty = true;
+        block._localEdit = true;
+        _revertIfBackToOriginal(stagedArr, ctx.movingIdx);
         if (typeof _recordUndoChangeImmediate === 'function') _recordUndoChangeImmediate();
       }
     }
@@ -5269,11 +8152,24 @@ window.addEventListener('blur', () => {
 //    renderHadragRequestsList/renderShekemRequestsList); אם עדיין לא נשמר, רק מסירה מהזיכרון.
 //    פונקציה משותפת לאייקון ה-✕ ולתפריט הקליק-הימני (ראו למטה).
 async function deletePendingReqBlock(type, idx) {
+  const releaseNav = _lockWeekNav();   // המחיקה כותבת לפי "השבוע המוצג": אין מעבר שבוע באמצע
+  try { return await _deletePendingReqBlockImpl(type, idx); } finally { releaseNav(); }
+}
+async function _deletePendingReqBlockImpl(type, idx) {
+  const w = currentWeek, y = currentYear;
   const stagedArr = type === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks;
   const block = stagedArr[idx];
   if (!block) return;
 
+  if (block.fromApproved) {   // בלוק שנוצר מהעברה של שיבוץ מאושר - מחיקתו היא ביטול השיבוץ
+    await cancelApprovedBooking(type, Object.assign({ reqId: block.reqId }, block.orig));
+    return;
+  }
+
   if (block.reqId) {
+    // ייתכן שהבקשה כבר שובצה בטיוטת המנהל (ועוד לא הופצה) - משחררים את המשבצת, אחרת היא נשארת "יתומה"
+    await _recordCancelledRequests(type, [block.reqId], w, y);
+    await releaseRequestPlacements(type, new Set([block.reqId]), w, y);
     if (type === 'hadrag') await deleteHadragRequest(block.reqId);
     else await deleteShekemRequest(block.reqId);
   } else {
@@ -5284,10 +8180,19 @@ async function deletePendingReqBlock(type, idx) {
 }
 
 document.addEventListener('click', async function(e) {
+  const del = e.target.closest('.own-delete-icon');
+  if (!del) return;
+  const cell = del.closest('td.req-cell');
+  const tbody = cell && cell.closest('tbody');
+  if (!tbody || !cell._ownApproved) return;
+  await cancelApprovedBooking(tbody.id.includes('shekem') ? 'shekem' : 'hadrag', cell._ownApproved);
+});
+
+document.addEventListener('click', async function(e) {
   const del = e.target.closest('.req-delete-icon');
   if (!del) return;
   if (isReadOnlyMode()) return;
-  const tbody = del.closest('tbody');
+  const tbody = _reqBodyOf(del);
   if (!tbody) return;
   const type = tbody.id.includes('shekem') ? 'shekem' : 'hadrag';
   await deletePendingReqBlock(type, parseInt(del.dataset.stagedIdx, 10));
@@ -5301,7 +8206,7 @@ let reqClipboard = null;
 /** מעתיקה בלוק "ממתין" מתא נתון (td.req-cell.pending-block) ל-reqClipboard. */
 function reqCopyFromCell(cell) {
   if (!cell || cell.dataset.stagedIdx === undefined) return;
-  const tbody = cell.closest('tbody');
+  const tbody = _reqBodyOf(cell);
   if (!tbody) return;
   const type = tbody.id.includes('shekem') ? 'shekem' : 'hadrag';
   const stagedArr = type === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks;
@@ -5314,8 +8219,10 @@ function reqCopyFromCell(cell) {
 }
 
 /** מדביקה את reqClipboard כבלוק "ממתין" חדש בתא ריק נתון (יום/שורה נגזרים מהתא). */
-async function reqPasteToCell(cell) {
+async function reqPasteToCell(cell) { return _gridOp(() => _reqPasteToCellImpl(cell)); }
+async function _reqPasteToCellImpl(cell) {
   if (!reqClipboard || !cell) return;
+  if (cell.dataset.col === undefined) { alert('אפשר להדביק רק על משבצת ריקה.'); return; } // שכבת התנגשות, לא תא גריד
   if (cell.classList.contains('pending-block') || cell.classList.contains('approved-block')) {
     alert('אפשר להדביק רק על משבצת ריקה.');
     return;
@@ -5336,6 +8243,7 @@ async function reqPasteToCell(cell) {
   const currentPage = window.location.pathname.split('/').pop();
   stagedArr.push({
     reqId: null,
+    draftId: _newDraftId(),
     facility: type === 'hadrag' ? facility : null,
     day, startRow, span,
     text: reqClipboard.text,
@@ -5364,8 +8272,8 @@ document.addEventListener('DOMContentLoaded', () => {
   let ctxCell = null;
 
   document.addEventListener('contextmenu', function(e) {
-    const cell = e.target.closest('td.req-cell');
-    if (!cell || cell.classList.contains('approved-block') || isReadOnlyMode()) return;
+    const cell = e.target.closest('td.req-cell, .req-lane-block');
+    if (!cell || (cell.classList.contains('approved-block') && !cell.classList.contains('own-approved')) || isReadOnlyMode()) return;
     e.preventDefault();
     ctxCell = cell;
     reqSelectedCell = cell;
@@ -5379,6 +8287,7 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('req-ctx-btn-copy').addEventListener('click', (e) => {
     e.stopPropagation();
     menu.style.display = 'none';
+    if (ctxCell && ctxCell._ownApproved) { reqClipboard = { text: ctxCell._ownApproved.text, span: ctxCell._ownApproved.span }; return; }
     reqCopyFromCell(ctxCell);
   });
 
@@ -5391,8 +8300,13 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('req-ctx-btn-delete').addEventListener('click', async (e) => {
     e.stopPropagation();
     menu.style.display = 'none';
+    if (ctxCell && ctxCell._ownApproved) {
+      const tb = ctxCell.closest('tbody');
+      if (tb) await cancelApprovedBooking(tb.id.includes('shekem') ? 'shekem' : 'hadrag', ctxCell._ownApproved);
+      return;
+    }
     if (!ctxCell || ctxCell.dataset.stagedIdx === undefined) return;
-    const tbody = ctxCell.closest('tbody');
+    const tbody = _reqBodyOf(ctxCell);
     if (!tbody) return;
     const type = tbody.id.includes('shekem') ? 'shekem' : 'hadrag';
     await deletePendingReqBlock(type, parseInt(ctxCell.dataset.stagedIdx, 10));
@@ -5411,7 +8325,7 @@ document.addEventListener('keydown', async function(e) {
   let cell = reqSelectedCell;
   const activeElement = document.activeElement;
   if (!cell && activeElement && activeElement.tagName === 'TEXTAREA') {
-    cell = activeElement.closest('td.req-cell');
+    cell = activeElement.closest('td.req-cell, .req-lane-block');
   }
   if (!cell && activeElement && activeElement.classList && activeElement.classList.contains('req-cell')) {
     cell = activeElement;
@@ -5439,94 +8353,79 @@ document.addEventListener('keydown', async function(e) {
  *   true אחרת - כולל כשאין בלוקים בכלל, זה לא מצב שגיאה.
  */
 async function commitHadragStagedBlocks() {
-  if (hadragStagedBlocks.length === 0) return true;
-  if (hadragStagedBlocks.some(b => !b.text || !b.text.trim())) {
+  if (hadragStagedBlocks.length === 0 && unitCancelled.hadrag.length === 0) return true;
+  if ((_commitSubset.hadrag || hadragStagedBlocks).some(b => !b.text || !b.text.trim())) {
     alert('יש להזין טקסט לכל בקשת חדר"ג בגריד לפני השמירה.');
     return false;
   }
 
-  const requests = await loadHadragRequests(currentWeek, currentYear);
-  hadragStagedBlocks.forEach((block, i) => {
-    const startTime = rowIndexToTime(block.startRow);
-    const endTime = rowIndexToTime(block.startRow + block.span);
-    if (block.reqId) {
-      const existing = requests.find(r => r.id === block.reqId);
-      if (existing) {
-        existing.facility = block.facility;
-        existing.day = block.day;
-        existing.startTime = startTime;
-        existing.endTime = endTime;
-        existing.text = block.text.trim();
-      }
-    } else {
-      requests.push({
-        id: Date.now().toString(36) + i,
-        facility: block.facility,
-        text: block.text.trim(),
-        day: block.day,
-        startTime, endTime,
-        unit: block.unitClass,
-        unitName: block.unitName,
-        status: 'pending'
-      });
-    }
+  const loadedRequests = await _readListStrict(getHadragRequestsKey(currentWeek, currentYear));
+  if (!loadedRequests) { _warnReadFailed(); return false; }
+  const _priorIds = new Set(loadedRequests.map(r => r && r.id));
+  const _commitWeek = currentWeek, _commitYear = currentYear;
+  const _batch = (_commitSubset.hadrag || hadragStagedBlocks).slice();   // רק מה שהיה בגריד בתחילת השמירה: בלוק שצויר בזמן ההמתנה לשרת נשאר לשמירה הבאה
+  const changes = await _applyUnitGridChanges('hadrag', loadedRequests, currentWeek, currentYear);
+  const requests = changes.requests;
+  const cancelledIds = await DataService.getItem(_cancelledReqKey('hadrag', currentWeek, currentYear));
+  _batch.forEach((block, i) => {
+    if (!block.reqId) _addNewRequest('hadrag', requests, Array.isArray(cancelledIds) ? cancelledIds : [], block, i);
   });
 
-  await saveHadragRequests(requests, currentWeek, currentYear);
-  // מרוקנים במפורש את אחסון הטיוטה (ראו getUnitStagedDraftKey/_persistUnitStagedDraft) - כל
-  // הבלוקים שהיו בה הפכו הרגע לרשומות בקשה אמיתיות (עם reqId). בלי הריקון המפורש הזה,
-  // loadUnitRequestGridState (שרץ מיד אחרי, דרך renderHadragRequestsList) היה טוען את
-  // הטיוטה הישנה בנוסף לרשומה שכבר קיימת עכשיו ב-allRequests - ומשכפל את אותו בלוק פעמיים.
+  // מכאן ועד תחילת כתיבת הבקשות אין await: המצב "לא שמור" מתנקה (בזיכרון ובטיוטה) באותו רגע שבו הבקשות נכתבות,
+  // כך שרענון אוטומטי שרץ באמצע לא ישמור שוב את מה שכבר נשמר (זה היה משכפל בקשות / משאיר שיבוץ "ממתין")
+  _unitCommitEpoch++;
+  hadragStagedBlocks = hadragStagedBlocks.filter(b => !_batch.includes(b));
+  unitCancelled.hadrag = [];
   const commitPage = window.location.pathname.split('/').pop();
   const commitUnitClass = PAGE_UNIT_MAP[commitPage];
-  if (commitUnitClass) {
-    await DataService.setItem(getUnitStagedDraftKey('hadrag', commitUnitClass, currentWeek, currentYear), []);
-  }
+  const clearDraft = (commitUnitClass && !isColumnMode()) ? DataService.setItem(getUnitStagedDraftKey('hadrag', commitUnitClass, currentWeek, currentYear), []) : null;
+  const savingRequests = saveHadragRequests(requests, currentWeek, currentYear);
+  await Promise.all([clearDraft, savingRequests]);
+  _reassertListEntries(getHadragRequestsKey(_commitWeek, _commitYear), requests.filter(r => r && !_priorIds.has(r.id)), []);
+  _unitCommitEpoch++;
+  if (typeof addNotification === 'function') changes.notes.forEach(n => addNotification(n, 'unit-ready'));
   if (typeof renderHadragRequestsList === 'function') await renderHadragRequestsList();
+  // אחרי שמירה שהעבירה/ביטלה שיבוץ - ביטול-פעולה לא יחזיר את הגריד שלפני השמירה (שמירה נוספת הייתה שולחת שוב)
+  if (changes.released && typeof resetUndoHistory === 'function') resetUndoHistory();
   return true;
 }
 
 /** מקבילה ל-commitHadragStagedBlocks עבור שק"ם (ללא שדה facility). */
 async function commitShekemStagedBlocks() {
-  if (shekemStagedBlocks.length === 0) return true;
-  if (shekemStagedBlocks.some(b => !b.text || !b.text.trim())) {
+  if (shekemStagedBlocks.length === 0 && unitCancelled.shekem.length === 0) return true;
+  if ((_commitSubset.shekem || shekemStagedBlocks).some(b => !b.text || !b.text.trim())) {
     alert('יש להזין טקסט לכל בקשת שק"ם בגריד לפני השמירה.');
     return false;
   }
 
-  const requests = await loadShekemRequests(currentWeek, currentYear);
-  shekemStagedBlocks.forEach((block, i) => {
-    const startTime = rowIndexToTime(block.startRow);
-    const endTime = rowIndexToTime(block.startRow + block.span);
-    if (block.reqId) {
-      const existing = requests.find(r => r.id === block.reqId);
-      if (existing) {
-        existing.day = block.day;
-        existing.startTime = startTime;
-        existing.endTime = endTime;
-        existing.text = block.text.trim();
-      }
-    } else {
-      requests.push({
-        id: Date.now().toString(36) + i,
-        text: block.text.trim(),
-        day: block.day,
-        startTime, endTime,
-        unit: block.unitClass,
-        unitName: block.unitName,
-        status: 'pending'
-      });
-    }
+  const loadedRequests = await _readListStrict(getShekemRequestsKey(currentWeek, currentYear));
+  if (!loadedRequests) { _warnReadFailed(); return false; }
+  const _priorIds = new Set(loadedRequests.map(r => r && r.id));
+  const _commitWeek = currentWeek, _commitYear = currentYear;
+  const _batch = (_commitSubset.shekem || shekemStagedBlocks).slice();   // רק מה שהיה בגריד בתחילת השמירה: בלוק שצויר בזמן ההמתנה לשרת נשאר לשמירה הבאה
+  const changes = await _applyUnitGridChanges('shekem', loadedRequests, currentWeek, currentYear);
+  const requests = changes.requests;
+  const cancelledIds = await DataService.getItem(_cancelledReqKey('shekem', currentWeek, currentYear));
+  _batch.forEach((block, i) => {
+    if (!block.reqId) _addNewRequest('shekem', requests, Array.isArray(cancelledIds) ? cancelledIds : [], block, i);
   });
 
-  await saveShekemRequests(requests, currentWeek, currentYear);
-  // מרוקנים במפורש את אחסון הטיוטה - ראו הערה מפורטת ב-commitHadragStagedBlocks.
+  // מכאן ועד תחילת כתיבת הבקשות אין await: המצב "לא שמור" מתנקה (בזיכרון ובטיוטה) באותו רגע שבו הבקשות נכתבות,
+  // כך שרענון אוטומטי שרץ באמצע לא ישמור שוב את מה שכבר נשמר (זה היה משכפל בקשות / משאיר שיבוץ "ממתין")
+  _unitCommitEpoch++;
+  shekemStagedBlocks = shekemStagedBlocks.filter(b => !_batch.includes(b));
+  unitCancelled.shekem = [];
   const commitPage = window.location.pathname.split('/').pop();
   const commitUnitClass = PAGE_UNIT_MAP[commitPage];
-  if (commitUnitClass) {
-    await DataService.setItem(getUnitStagedDraftKey('shekem', commitUnitClass, currentWeek, currentYear), []);
-  }
+  const clearDraft = (commitUnitClass && !isColumnMode()) ? DataService.setItem(getUnitStagedDraftKey('shekem', commitUnitClass, currentWeek, currentYear), []) : null;
+  const savingRequests = saveShekemRequests(requests, currentWeek, currentYear);
+  await Promise.all([clearDraft, savingRequests]);
+  _reassertListEntries(getShekemRequestsKey(_commitWeek, _commitYear), requests.filter(r => r && !_priorIds.has(r.id)), []);
+  _unitCommitEpoch++;
+  if (typeof addNotification === 'function') changes.notes.forEach(n => addNotification(n, 'unit-ready'));
   if (typeof renderShekemRequestsList === 'function') await renderShekemRequestsList();
+  // אחרי שמירה שהעבירה/ביטלה שיבוץ - ביטול-פעולה לא יחזיר את הגריד שלפני השמירה (שמירה נוספת הייתה שולחת שוב)
+  if (changes.released && typeof resetUndoHistory === 'function') resetUndoHistory();
   return true;
 }
 
@@ -5548,7 +8447,12 @@ function getUnitStagedDraftKey(type, unitClass, week, year) {
 }
 
 /** טוענת את בלוקי הטיוטה הממתינים (בלי reqId) שנשמרו עבור יחידה/שבוע/שנה נתונים - ריק אם אין. */
+function _columnLocalDraftKey(type, week, year) { return `pakadex_col_staged_${type}_week${week}_year${year}`; }
+
 async function loadUnitStagedDraft(type, unitClass, week, year) {
+  if (isColumnMode()) {
+    try { const local = JSON.parse(localStorage.getItem(_columnLocalDraftKey(type, week, year)) || '[]'); return Array.isArray(local) ? local : []; } catch (e) { return []; }
+  }
   const list = await DataService.getItem(getUnitStagedDraftKey(type, unitClass, week, year));
   return Array.isArray(list) ? list : [];
 }
@@ -5562,12 +8466,29 @@ async function loadUnitStagedDraft(type, unitClass, week, year) {
  * @param {'hadrag'|'shekem'} type
  */
 function _persistUnitStagedDraft(type) {
+  if (_gridStateFor[type] !== _gridStateWeekKey()) return;   // הבלוקים שבזיכרון לא של השבוע המוצג - לא כותבים אותם לטיוטה שלו
   const stagedArr = type === 'hadrag' ? hadragStagedBlocks : shekemStagedBlocks;
   const currentPage = window.location.pathname.split('/').pop();
   const unitClass = PAGE_UNIT_MAP[currentPage];
   if (!unitClass) return;
-  const uncommitted = stagedArr.filter(b => !b.reqId);
-  DataService.setItem(getUnitStagedDraftKey(type, unitClass, currentWeek, currentYear), uncommitted);
+  const uncommitted = stagedArr.filter(b => !b.reqId || b.dirty)
+    .map(b => { const copy = Object.assign({}, b); delete copy._localEdit; return copy; })
+    .concat(unitCancelled[type]);
+  if (isColumnMode()) {
+    try { localStorage.setItem(_columnLocalDraftKey(type, currentWeek, currentYear), JSON.stringify(uncommitted)); } catch (e) { /* ignore */ }
+    return;
+  }
+  const draftKey = getUnitStagedDraftKey(type, unitClass, currentWeek, currentYear);
+  // קריאה שנכשלה: הטיוטה בשרת אולי אמיתית ואנחנו רואים ריק - לא דורסים אותה
+  if (_readFailedStrict(draftKey)) return;
+  if (uncommitted.length === 0) {
+    // אין מה לנקות: לא יוצרים קובץ טיוטה ריק רק מפתיחת עמוד או מעבר שבוע
+    const cur = localStorage.getItem(draftKey);
+    if (cur === null || cur === '[]') return;
+    DataService.setItem(draftKey, uncommitted);
+    return;
+  }
+  persistIfChanged(draftKey, uncommitted);
 }
 
 /**
@@ -5718,7 +8639,13 @@ async function autoPlaceRequests(type) {
   const publishedRequests = (await fetchTableData(requestsKeyBase + '_published')) || [];
   const publishedIds = new Set(publishedRequests.map(r => r.id));
   const candidates = allRequests.filter(req => req.status !== 'approved' && publishedIds.has(req.id));
-  if (candidates.length === 0) return;
+  const cancelledList = await fetchTableData(_cancelledReqKey(type, reqWeek, reqYear));
+  const stillExists = new Set(allRequests.map(r => r.id));
+  const cancelled = new Set((Array.isArray(cancelledList) ? cancelledList : []).filter(id => !stillExists.has(id)));
+  const releasedList = await fetchTableData(_releasedPlacesKey(type, reqWeek, reqYear));
+  const releasedNow = Date.now();
+  const releasedPlaces = (Array.isArray(releasedList) ? releasedList : []).filter(x => x && releasedNow - x.at < RELEASED_PLACES_MS);
+  if (candidates.length === 0 && cancelled.size === 0 && releasedPlaces.length === 0) return;
 
   const dataPrefix = _platoonDataKeyPrefix(type);
   const stackedPrefix = _platoonStackedKeyPrefix(type);
@@ -5731,19 +8658,60 @@ async function autoPlaceRequests(type) {
     stackedByTable[tableId] = (await DataService.getItem(`${stackedPrefix}_${tableId}_week${reqWeek}_year${reqYear}`)) || [];
   }
 
+  // קריאה שנכשלה (במקום "אין נתונים") - לא משבצים ולא כותבים: אחרת טבלה שלא נקראה נכתבת בחזרה עם השיבוץ החדש בלבד
+  const neededKeys = [requestsKeyBase, requestsKeyBase + '_published', _cancelledReqKey(type, reqWeek, reqYear), _releasedPlacesKey(type, reqWeek, reqYear)]
+    .concat(tableIds.map(tid => `${dataPrefix}_${tid}_week${reqWeek}_year${reqYear}`))
+    .concat(tableIds.map(tid => `${stackedPrefix}_${tid}_week${reqWeek}_year${reqYear}`));
+  if (neededKeys.some(k => _readFailedStrict(k))) { console.warn('autoPlaceRequests skipped: a read from the server failed'); return; }
+
   let requestsChanged = false;
+
+  // שיבוץ ישן שמסך מנהל ישן כתב בחזרה בלי קישור לבקשה (שיבוץ שהמנהל הקליד בעצמו והיחידה הזיזה/ביטלה)
+  releasedPlaces.forEach(place => {
+    const tid = isHadrag ? 'body-' + place.facility : 'body-shekem';
+    const data = dataByTable[tid];
+    const cell = data && data[`${place.startRow}_${place.day}`];
+    if (!cell || cell.reqId || String(cell.val || '').trim() !== place.text) return;
+    const span = Math.max(1, cell.span || 1);
+    for (let i = 0; i < span; i++) data[`${place.startRow + i}_${place.day}`] = { val: '', span: 1, disp: '', classes: [], reqId: null };
+    changedData.add(tid);
+  });
+
+  if (cancelled.size) {
+    tableIds.forEach(tid => {
+      if (_clearPlacements(dataByTable[tid], c => cancelled.has(c.reqId))) changedData.add(tid);
+      const before = stackedByTable[tid].length;
+      stackedByTable[tid] = stackedByTable[tid].filter(x => !(x && cancelled.has(x.reqId)));
+      if (stackedByTable[tid].length !== before) changedStacked.add(tid);
+    });
+  }
 
   for (const req of candidates) {
     const tableId = isHadrag ? ('body-' + req.facility) : 'body-shekem';
     if (!dataByTable[tableId]) continue;
 
-    const alreadyPlaced = Object.values(dataByTable[tableId]).some(c => c && c.reqId === req.id);
-    const alreadyStacked = stackedByTable[tableId].some(s => s.reqId === req.id);
-    if (alreadyPlaced || alreadyStacked) continue;
-
     const startRow = timeToRowIndex(req.startTime);
     const endRow = Math.max(startRow, timeToRowIndex(req.endTime) - 1);
     const span = endRow - startRow + 1;
+
+    // הצבה קיימת של אותה בקשה: אם היא במקום ובשעות המבוקשים - הבקשה משובצת. אם היא במקום אחר, זו הצבה ישנה
+    // (היחידה העבירה את הבקשה והמסך של המנהל כתב אותה בחזרה) - מסירים אותה ומשבצים במקום המבוקש
+    let placedHere = false;
+    tableIds.forEach(tid => {
+      const removed = _clearPlacements(dataByTable[tid] || {}, (c, k) => {
+        if (c.reqId !== req.id) return false;
+        const same = tid === tableId && k === `${startRow}_${req.day}` && (c.span || 1) === span;
+        if (same) placedHere = true;
+        return !same;
+      });
+      if (removed) changedData.add(tid);
+      const before = (stackedByTable[tid] || []).length;
+      stackedByTable[tid] = (stackedByTable[tid] || []).filter(x => !(x && x.reqId === req.id
+        && !(tid === tableId && x.day === req.day && x.startRow === startRow && x.span === span)));
+      if (stackedByTable[tid].length !== before) changedStacked.add(tid);
+    });
+    if (placedHere) { req.status = 'approved'; requestsChanged = true; continue; }
+    if (stackedByTable[tableId].some(x => x && x.reqId === req.id)) continue;
 
     if (_platoonRangeOccupied(dataByTable[tableId], req.day, startRow, endRow)) {
       stackedByTable[tableId].push({
@@ -5780,38 +8748,186 @@ async function autoPlaceRequests(type) {
  * (ראו מנגנון הגרירה הייעודי) ומחיקה (✕ קטן בפינת השכבה).
  * @param {'hadrag'|'shekem'} type
  */
+/**
+ * הקצאת "נתיבים" להתנגשויות: בקשות שהתנגשו באותו יום ובשעות חופפות מוצגות זו לצד זו (נתיב לכל
+ * אחת) ולא זו על גבי זו. נתיב 0 הוא הגריד עצמו (השיבוץ הקיים), ולכן להתנגשויות מוקצים נתיבים 1 ואילך;
+ * התנגשויות שלא חופפות זו לזו בשעות חולקות אותו נתיב. מחזירה את הנתיב של כל פריט ואת מספר
+ * הנתיבים הכולל בכל יום (>= 1) - לפיו מתרחבת עמודת היום.
+ * @param {Array<{day:number,startRow:number,span:number}>} stacked
+ * @returns {{lanes:number[], perDay:number[]}}
+ */
+function _stackedAssignLanes(stacked) {
+  // בגריד הבקשות של היחידה כל בקשה כזו מתנגשת עם שיבוץ קיים -> נתיבים מ-1 ואילך (אותו אלגוריתם כמו אצל המנהל)
+  const r = _platoonAnalyzeConflicts(null, stacked, true);
+  return { lanes: r.lanes, perDay: r.perDay };
+}
+
+/**
+ * מרחיבה את עמודות הימים של טבלת חדר"ג/שק"ם לפי מספר הנתיבים של כל יום (perDay): עמודה עם L נתיבים
+ * רחבה פי L מרוחב יום רגיל, והטבלה כולה (והמעטפת שלה) גדלה בהתאם - אם צריך, נוצרת גלילה אופקית.
+ * כשאין התנגשויות כלל מחזירה את הטבלה בדיוק למצבה המקורי. משאירה על הטבלה: data-wide (העמודות
+ * המורחבות), data-lanes (רשימת מספרי הנתיבים) ומשתני --ln0..--ln6 שבהם משתמש ה-CSS כדי לצמצם את
+ * הצבע והטקסט של השיבוצים הרגילים לנתיב הראשון (ראו style.css, "נתיבי התנגשות").
+ */
+function _platoonApplyLaneWidths(table, perDay) {
+  if (!table || !table.tHead || !table.tHead.rows.length) return;
+  const ths = Array.from(table.tHead.rows[0].cells);
+  const host = table.closest('.facility-table-wrapper, .req-facility-wrapper');
+  if (host && host.dataset.baseMinWidth === undefined) host.dataset.baseMinWidth = host.style.minWidth || '';
+
+  // איפוס למצב המקורי - כדי למדוד את רוחב היום הרגיל
+  table.style.width = '';
+  ths.slice(1).forEach(th => { th.style.width = ''; });
+  if (host) host.style.minWidth = host.dataset.baseMinWidth;
+  table.removeAttribute('data-wide');
+  table.removeAttribute('data-lanes');
+  for (let c = 0; c < 7; c++) table.style.removeProperty('--ln' + c);
+  if (!perDay.some(n => n > 1)) return;
+
+  const timeW = ths[0].offsetWidth;
+  const dayW = ths[1] ? ths[1].offsetWidth : 0;
+  if (!dayW) return; // הטבלה מוסתרת כרגע (טאב אחר) - לא מודדים
+  let total = timeW;
+  const wide = [];
+  perDay.forEach((n, c) => {
+    const th = ths[c + 1];
+    if (!th) return;
+    th.style.width = (n * dayW) + 'px';
+    total += n * dayW;
+    if (n > 1) wide.push('c' + c);
+    table.style.setProperty('--ln' + c, String(n));
+  });
+  table.style.width = total + 'px';
+  if (host) host.style.minWidth = total + 'px';
+  table.setAttribute('data-wide', wide.join(' '));
+  table.setAttribute('data-lanes', perDay.join(','));
+}
+
+/**
+ * ממקמת שכבה (position:absolute בתוך host) כך שתכסה בדיוק את מלבן המסך הרצוי (קואורדינטות viewport).
+ * המיקום נקבע בשני שלבים (ניחוש + תיקון לפי המדידה בפועל), כדי להיות נכון גם כשעל המעטפת חל CSS zoom
+ * (סליידר הזום בחדר"ג) וגם כשהמעטפת עצמה גוללת (שק"ם).
+ */
+function _placeOverlayOnRect(host, overlay, want) {
+  host.appendChild(overlay);
+  const hr = host.getBoundingClientRect();
+  const put = (f) => {
+    overlay.style.width = (want.width / f) + 'px';
+    overlay.style.height = (want.height / f) + 'px';
+    overlay.style.left = ((want.left - hr.left) / f + host.scrollLeft - host.clientLeft) + 'px';
+    overlay.style.top = ((want.top - hr.top) / f + host.scrollTop - host.clientTop) + 'px';
+  };
+  put(1);
+  let f = overlay.getBoundingClientRect().width / Math.max(1, want.width);
+  if (!(f > 0.05 && f < 20)) f = 1;
+  if (Math.abs(f - 1) > 0.01) put(f);
+  const got = overlay.getBoundingClientRect();
+  overlay.style.left = (parseFloat(overlay.style.left) + (want.left - got.left) / f) + 'px';
+  overlay.style.top = (parseFloat(overlay.style.top) + (want.top - got.top) / f) + 'px';
+}
+
+/**
+ * קווי רשת (גבולות שורות) בחלק של העמודה המורחבת שמחוץ לנתיב הראשון - שם התא הממוזג של שיבוץ הוא רחב אך
+ * נראה ריק, ובלי הקווים הוא נראה כשטח לבן אחד במקום משבצות. מצוירים כ-SVG אחד לכל עמודה מורחבת (קווים חדים,
+ * בדיוק בגבולות השורות בפועל, בלי תלות בזום), מתחת לשכבות ההתנגשות. אין קווים בעמודות שלא הורחבו.
+ * @param {HTMLTableElement} table
+ * @param {number[]} perDay - מספר הנתיבים בכל יום (מ-_platoonAnalyzeConflicts / _stackedAssignLanes)
+ */
+function _renderLaneGridLines(table, perDay) {
+  const host = table.closest('.facility-table-wrapper, .req-facility-wrapper') || table.closest('.table-container') || table.parentElement;
+  if (!host) return;
+  host.querySelectorAll('.lane-grid-lines').forEach(el => {
+    if (el.dataset.table === (table.querySelector('tbody') && table.querySelector('tbody').id)) el.remove();
+  });
+  const tbody = table.tBodies[0];
+  if (!tbody || !table.tHead || !table.getClientRects().length || !perDay.some(n => n > 1) || !tbody.rows.length) return;
+  if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+  const ths = Array.from(table.tHead.rows[0].cells);
+  const first = tbody.rows[0].firstElementChild.getBoundingClientRect();
+  const lastRect = tbody.rows[tbody.rows.length - 1].firstElementChild.getBoundingClientRect();
+  const bottoms = Array.from(tbody.rows).map(tr => tr.firstElementChild.getBoundingClientRect().bottom - first.top);
+  const height = lastRect.bottom - first.top;
+  perDay.forEach((n, c) => {
+    const th = ths[c + 1];
+    if (n <= 1 || !th) return;
+    const r = th.getBoundingClientRect();
+    const laneW = r.width / n;
+    const width = r.width - laneW;       // כל הנתיבים חוץ מהראשון (הימני)
+    if (width < 2) return;
+    // קווי השורות הם אלמנטים עם גבול של פיקסל אחד (לא SVG/גרדיאנט): הדפדפן מצמיד אותם לפיקסלים של המסך
+    // בדיוק כמו גבולות התאים עצמם, ולכן הם נראים זהים לשאר הרשת גם בזום חלקי (70%) - בלי קווים דהויים/כפולים.
+    const box = document.createElement('div');
+    box.className = 'lane-grid-lines';
+    box.dataset.table = tbody.id;
+    _placeOverlayOnRect(host, box, { left: r.left, top: first.top, width, height });
+    const k = (box.getBoundingClientRect().height / Math.max(1, box.offsetHeight)) || 1;   // יחס מסך/מקומי (זום)
+    // רק בתוך תאים ממוזגים (שם אין גבול משלהם): בשורות רגילות הגבול של התא עצמו כבר מוצג - קו נוסף שם יצר קו כפול
+    const inner = new Set();
+    tbody.querySelectorAll(`td[data-col="${c}"]`).forEach(td => {
+      const span = td.rowSpan || 1;
+      const r0 = parseInt(td.dataset.row, 10);
+      if (span > 1 && !isNaN(r0)) for (let i = r0; i < r0 + span - 1; i++) inner.add(i);
+    });
+    bottoms.forEach((y, rowIdx) => {
+      if (!inner.has(rowIdx)) return;
+      const line = document.createElement('div');
+      line.style.cssText = `position:absolute;left:0;right:0;height:0;border-bottom:1px solid #cbd5e1;top:${(y / k) - 1}px;`;
+      box.appendChild(line);
+    });
+  });
+}
+
 async function renderStackedConflicts(type) {
   const stackedPrefix = _platoonStackedKeyPrefix(type);
+  // השבוע נקבע פעם אחת: רשימת ההערמות והנתונים חייבים להיות של אותו שבוע, ותוצאה של שבוע שכבר לא מוצג נזרקת
+  const reqWeek = currentWeek, reqYear = currentYear;
 
   for (const tableId of _platoonTableIds(type)) {
     const tbody = document.getElementById(tableId);
     if (!tbody) continue;
-    const stacked = (await DataService.getItem(`${stackedPrefix}_${tableId}_week${currentWeek}_year${currentYear}`)) || [];
+    const rawStacked = await DataService.getItem(`${stackedPrefix}_${tableId}_week${reqWeek}_year${reqYear}`);
+    const stacked = (Array.isArray(rawStacked) ? rawStacked : []).filter(it => it && typeof it === 'object');   // רשומות פגומות מסוננות
+    const gridData = stacked.length ? ((await DataService.getItem(`${_platoonDataKeyPrefix(type)}_${tableId}_week${reqWeek}_year${reqYear}`)) || {}) : {};
+    if (reqWeek !== currentWeek || reqYear !== currentYear) return;   // עברו שבוע באמצע - הרינדור של השבוע החדש יחושב בנפרד
 
-    // מדלגים על הריקון+בנייה מחדש של שכבות ההתנגשות אם הנתונים זהים למה שכבר מוצג - בלי זה
-    // השכבות (מוצמדות ל-document.body, לא לתוך התא) נעלמות ומופיעות מחדש בכל מחזור רענון
-    // אוטומטי (כל כמה שניות) גם כשלא השתנה כלום, מה שנראה כ"הבהוב" בעמוד (אפיון QA: "פלוגתי
-    // מרצד") - אותה תבנית בדיוק כמו _renderDataChanged ב-loadHadragTables/loadShekemTables.
-    if (!_renderDataChanged('stackedConflicts_' + type + '_' + tableId, stacked)) continue;
+    const table = tbody.closest('table');
+    const visible = !!table && table.getClientRects().length > 0;
+
+    // מדלגים על הריקון+בנייה מחדש של השכבות אם הנתונים זהים למה שכבר מוצג - בלי זה השכבות
+    // נעלמות ומופיעות מחדש בכל מחזור רענון אוטומטי (כל כמה שניות) גם כשלא השתנה כלום, מה שנראה
+    // כ"הבהוב" בעמוד (אפיון QA: "פלוגתי מרצד") - אותה תבנית בדיוק כמו _renderDataChanged
+    // ב-loadHadragTables/loadShekemTables. רוחב החלון והנראות הם חלק מהחתימה: שינוי גודל חלון או
+    // מעבר בין טאבים ממקם מחדש.
+    if (!_renderDataChanged('stackedConflicts_' + type + '_' + tableId, { stacked, grid: gridData, vw: window.innerWidth, visible })) continue;
 
     document.querySelectorAll(`.stacked-conflict-overlay[data-type="${type}"][data-table-id="${tableId}"]`).forEach(el => el.remove());
+    if (typeof updateGlobalExportButtonStatus === 'function') updateGlobalExportButtonStatus();
+    if (!table) continue;
 
-    const headerRow = tbody.closest('table')?.querySelector('thead tr');
+    // התנגשויות מוצגות זו לצד זו: עמודת היום מתרחבת לפי מספר הנתיבים (ראו _stackedAssignLanes)
+    const { lanes, perDay } = _platoonAnalyzeConflicts(gridData, stacked);
+    _platoonApplyLaneWidths(table, perDay);
+    _renderLaneGridLines(table, perDay);
+    if (!visible) continue;
+
+    const host = table.closest('.facility-table-wrapper') || table.closest('.table-container') || table.parentElement;
+    if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+
+    const headerRow = table.querySelector('thead tr');
 
     stacked.forEach((item, idx) => {
       // מיקום המשבצת (item.startRow) עלול ליפול בתוך תא "מכוסה" (disp:'none') של בלוק ממוזג
-      // קיים - למשל התנגשות שמתחילה מאוחר יותר מהשיבוץ התפוס אך עדיין בתוך טווח השעות שלו.
-      // תא מכוסה כזה מוחזר כן מ-querySelector, אבל getBoundingClientRect שלו הוא אפס לגמרי
-      // (רוחב/גובה/מיקום 0), מה שהזיז את השכבה (וה-✕ שלה) לפינה השמאלית-עליונה של המסך במקום
-      // למקום הנכון (אפיון QA: "רואים רק איקס בצד שמאל של המסך"). לכן שואבים את הגיאומטריה לא
-      // מהתא הספציפי (שעלול להיות מכוסה) אלא משני מקורות שתמיד גלויים: תא עמודת השעה של אותה
-      // שורה (time-col, לעולם לא ממוזג/מוסתר - נותן top/height אמינים לשורה בודדת) ותא הכותרת
-      // (thead) של אותו יום (לעולם לא מושפע ממיזוגים בגוף הטבלה - נותן left/width אמינים).
+      // קיים - תא כזה מחזיר getBoundingClientRect אפס. לכן שואבים את הגיאומטריה משני מקורות
+      // שתמיד גלויים: תא עמודת השעה של השורה (time-col, לעולם לא ממוזג/מוסתר) ותא הכותרת של אותו
+      // יום (thead, לעולם לא מושפע ממיזוגים בגוף הטבלה).
       const tr = tbody.rows[item.startRow];
       const timeCell = tr ? tr.firstElementChild : null;
+      const lastTr = tbody.rows[Math.min(tbody.rows.length - 1, item.startRow + Math.max(1, item.span || 1) - 1)];
+      const lastTimeCell = lastTr ? lastTr.firstElementChild : null;
       const headerCell = headerRow ? headerRow.children[item.day + 1] : null;
-      if (!timeCell || !headerCell) return;
+      if (!timeCell || !lastTimeCell || !headerCell) return;
       const rowRect = timeCell.getBoundingClientRect();
+      const lastRect = lastTimeCell.getBoundingClientRect();
       const colRect = headerCell.getBoundingClientRect();
       if (rowRect.height === 0 || colRect.width === 0) return;
 
@@ -5825,21 +8941,177 @@ async function renderStackedConflicts(type) {
       overlay.dataset.unitClass = item.unitClass || 'bg-esuk';
       overlay.dataset.unitName = item.unitName || '';
       overlay.dataset.text = item.text || '';
-      overlay.title = (item.unitName ? item.unitName + ' - ' : '') + 'התנגשות זמנים - גרור למשבצת פנויה כדי לפתור';
+      overlay.dataset.lane = String(lanes[idx]);
+      const isConflict = lanes[idx] >= 1;
+      if (!isConflict) overlay.classList.add('stacked-unplaced');
+      overlay.title = (item.unitName ? item.unitName + ' - ' : '') + (item.text ? item.text + ' - ' : '')
+        + (isConflict ? 'התנגשות זמנים - גרור למשבצת פנויה כדי לפתור' : 'בקשה שעדיין לא שובצה (אין התנגשות) - אפשר לגרור אותה למשבצת פנויה לשיבוץ');
       overlay.innerHTML = `<span class="stacked-conflict-text">${escapeHtml(item.text)}</span><span class="stacked-conflict-del" title="מחק בקשה">✕</span>`;
-      // top מיושר בדיוק לפי rowRect, בלי שום היסט - כדי שהשעות של הבקשה יהיו קריאות במדויק
-      // מול עמודת השעה (בקשת המשתמש: "לשים את השיבוץ ממש על השעות"). ההיסט (idx + 1, לא idx
-      // - כדי שגם השכבה הראשונה תוזז מהתוכן התפוס שמתחתיה) הוא אך ורק אופקי (בצד), כדי
-      // שהתנגשויות מרובות עדיין יהיו ניתנות להבחנה זו מזו בלי לפגוע ביישור האנכי המדויק.
-      overlay.style.top = (rowRect.top + window.scrollY) + 'px';
-      overlay.style.left = (colRect.left + window.scrollX + (idx + 1) * 8) + 'px';
-      overlay.style.width = colRect.width + 'px';
-      overlay.style.height = (rowRect.height * item.span) + 'px';
-      overlay.style.zIndex = String(200 + idx);
-      document.body.appendChild(overlay);
+      overlay.style.zIndex = '6';
+
+      // הנתיב הראשון (0) הוא הגריד עצמו, בצד ימין של עמודת היום (RTL); כל התנגשות בנתיב משלה משמאלו,
+      // באותן שורות בדיוק של השעות שביקשה - כך שהשעות נקראות מול עמודת השעה.
+      const nLanes = perDay[item.day] || 1;
+      const laneW = colRect.width / nLanes;
+      const right = colRect.right - lanes[idx] * laneW;
+      _placeOverlayOnRect(host, overlay, {
+        left: right - laneW, top: rowRect.top, width: laneW, height: lastRect.bottom - rowRect.top
+      });
     });
   }
+  // רוחבי העמודות/המיקומים השתנו - ממקמים מחדש גם את סימון השעות (אם יש)
+  if (typeof _renderRowSelection === 'function') _renderRowSelection();
 }
+
+/* =========================================================
+   סימון כמה שורות (שעות) ביחד בטבלאות חדר"ג/שק"ם של המנהל - כמו סימון שורות באקסל.
+   לחיצה על תא שעה מסמנת את השורה, גרירה על עמודת השעה מסמנת טווח, Shift+לחיצה מרחיבה טווח,
+   Ctrl+לחיצה מוסיפה/מסירה שורה בודדת (גם לא רציפה), לחיצה על כותרת "שעה" מסמנת הכול (ושוב - מנקה),
+   Esc / ✕ בתג המידע מנקים. השעות המסומנות נצבעות קלות בכל הטבלאות שבעמוד (אותן שעות בכל המתקנים),
+   כך רואים במבט אחד איפה פנוי ואיפה כבר משובץ (בלי חלון קופץ).
+   הסימון הוא תצוגה בלבד: לא נשמר, לא משנה נתונים, ולא מפריע לגרירת-יצירה/הזזה של שיבוצים.
+========================================================= */
+const _rowSel = { rows: new Set(), anchor: -1, base: new Set(), dragging: false, moved: false, wasSingle: false, tbody: null };
+
+function _rowSelBodies() {
+  return Array.from(document.querySelectorAll('tbody[id^="body-"]')).filter(tb => tb.querySelector('td.platoon-cell'));
+}
+
+function _rowSelRuns() {
+  const arr = Array.from(_rowSel.rows).sort((a, b) => a - b);
+  const runs = [];
+  arr.forEach(r => {
+    const last = runs[runs.length - 1];
+    if (last && r === last[1] + 1) last[1] = r; else runs.push([r, r]);
+  });
+  return runs;
+}
+
+/** האם משבצת (שורה/יום) תפוסה: טקסט, צבע, חסומה, או מכוסה ע"י בלוק ממוזג. */
+function _rowSelCellOccupied(tbody, r, c) {
+  const td = tbody.querySelector(`td.platoon-cell[data-row="${r}"][data-col="${c}"]`);
+  if (!td) return true;
+  if (td.style.display === 'none') return true;
+  const ta = td.querySelector('textarea');
+  if (ta && ta.value.trim() !== '') return true;
+  return PERSISTABLE_CELL_CLASSES.some(cls => td.classList.contains(cls));
+}
+
+function _rowSelClear() {
+  _rowSel.rows.clear();
+  _rowSel.anchor = -1;
+  _renderRowSelection();
+}
+
+/** מציירת מחדש את שכבות הצביעה (אחת לכל טווח רציף בכל טבלה) ואת תג המידע. */
+function _renderRowSelection() {
+  document.querySelectorAll('.row-sel-overlay').forEach(el => el.remove());
+  if (_rowSel.rows.size === 0) return;
+
+  const runs = _rowSelRuns();
+  const bodies = _rowSelBodies();
+  bodies.forEach(tbody => {
+    const table = tbody.closest('table');
+    if (!table || !table.getClientRects().length || !table.tHead) return;
+    const host = table.closest('.facility-table-wrapper') || table.closest('.table-container') || table.parentElement;
+    if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+    const ths = Array.from(table.tHead.rows[0].cells).map(th => th.getBoundingClientRect());
+    const left = Math.min(...ths.map(r => r.left)), right = Math.max(...ths.map(r => r.right));
+    runs.forEach(([a, b]) => {
+      const tr0 = tbody.rows[a], tr1 = tbody.rows[Math.min(b, tbody.rows.length - 1)];
+      if (!tr0 || !tr1) return;
+      const r0 = tr0.firstElementChild.getBoundingClientRect(), r1 = tr1.firstElementChild.getBoundingClientRect();
+      if (!r0.height) return;
+      const ov = document.createElement('div');
+      ov.className = 'row-sel-overlay';
+      _placeOverlayOnRect(host, ov, { left, top: r0.top, width: right - left, height: r1.bottom - r0.top });
+    });
+  });
+
+}
+
+function _rowSelSetRange(a, b) {
+  const lo = Math.min(a, b), hi = Math.max(a, b);
+  const next = new Set(_rowSel.base);
+  for (let r = lo; r <= hi; r++) next.add(r);
+  _rowSel.rows = next;
+}
+
+document.addEventListener('mousedown', function (e) {
+  if (e.button !== 0) return;
+  // כותרת "שעה" - סימון כל השורות (ושוב - ניקוי)
+  const th = e.target.closest('th.time-col');
+  if (th) {
+    const tb = th.closest('table') && th.closest('table').querySelector('tbody[id^="body-"]');
+    if (!tb) return;
+    e.preventDefault();
+    if (_rowSel.rows.size === tb.rows.length) _rowSel.rows.clear();
+    else _rowSel.rows = new Set(Array.from({ length: tb.rows.length }, (_, i) => i));
+    _rowSel.anchor = 0;
+    _renderRowSelection();
+    return;
+  }
+  const td = e.target.closest('td.time-col');
+  if (!td) return;
+  const tbody = td.closest('tbody');
+  if (!tbody || !/^body-/.test(tbody.id)) return;
+  e.preventDefault();
+  const r = td.parentElement.sectionRowIndex;
+  _rowSel.tbody = tbody;
+  _rowSel.moved = false;
+  _rowSel.wasSingle = false;
+  if (e.shiftKey && _rowSel.anchor >= 0) {
+    _rowSel.base = e.ctrlKey || e.metaKey ? new Set(_rowSel.rows) : new Set();
+    _rowSelSetRange(_rowSel.anchor, r);
+  } else if (e.ctrlKey || e.metaKey) {
+    if (_rowSel.rows.has(r)) _rowSel.rows.delete(r); else _rowSel.rows.add(r);
+    _rowSel.anchor = r;
+    _rowSel.base = new Set(_rowSel.rows);
+  } else {
+    _rowSel.wasSingle = _rowSel.rows.size === 1 && _rowSel.rows.has(r);
+    _rowSel.anchor = r;
+    _rowSel.base = new Set();
+    _rowSel.rows = new Set([r]);
+    _rowSel.dragging = true;
+  }
+  _renderRowSelection();
+});
+
+document.addEventListener('mousemove', function (e) {
+  if (!_rowSel.dragging || !_rowSel.tbody) return;
+  const r = getRowIndexAtY(_rowSel.tbody, e.clientY);
+  if (r === -1) return;
+  const before = _rowSel.rows.size;
+  _rowSelSetRange(_rowSel.anchor, r);
+  if (r !== _rowSel.anchor) _rowSel.moved = true;
+  if (_rowSel.rows.size !== before) _renderRowSelection();
+});
+
+document.addEventListener('mouseup', function () {
+  if (!_rowSel.dragging) return;
+  _rowSel.dragging = false;
+  // לחיצה בודדת על השורה היחידה שכבר מסומנת - מבטלת את הסימון (כמו מתג)
+  if (_rowSel.wasSingle && !_rowSel.moved) _rowSelClear();
+});
+window.addEventListener('blur', () => { _rowSel.dragging = false; });
+
+document.addEventListener('keydown', function (e) {
+  if (e.key !== 'Escape' || _rowSel.rows.size === 0) return;
+  if (document.getElementById('co-modal-overlay')) return;
+  _rowSelClear();
+});
+
+// שינוי גודל חלון / רוחב עמודות: ממקמים מחדש את השכבות (ללא דיליי ארוך כדי לא להכביד)
+(function () {
+  let t = null;
+  window.addEventListener('resize', () => {
+    clearTimeout(t);
+    t = setTimeout(() => {
+      if (typeof renderStackedConflicts !== 'function' || !document.querySelector('.hadrag-table, .shekem-table')) return;
+      renderStackedConflicts('hadrag'); renderStackedConflicts('shekem');
+    }, 150);
+  });
+})();
 
 /**
  * מוחקת בקשת חדר"ג ומעדכנת את הרשימות בתצוגה - כולל הסרה ממחסנית ההתנגשויות אם הבקשה
@@ -5847,13 +9119,17 @@ async function renderStackedConflicts(type) {
  * @param {string} id - מזהה הבקשה
  */
 async function deleteHadragRequest(id) {
-  const requests = (await loadHadragRequests(currentWeek, currentYear)).filter(req => req.id !== id);
-  await saveHadragRequests(requests, currentWeek, currentYear);
+  const w = currentWeek, y = currentYear;
+  const loadedRequests = await _readListStrict(getHadragRequestsKey(w, y));
+  if (!loadedRequests) { _warnReadFailed(); return; }
+  const requests = loadedRequests.filter(req => req.id !== id);
+  _reassertDeleted.add(id);
+  await saveHadragRequests(requests, w, y);
   for (const tableId of _platoonTableIds('hadrag')) {
-    const key = `hadragStacked_${tableId}_week${currentWeek}_year${currentYear}`;
+    const key = `hadragStacked_${tableId}_week${w}_year${y}`;
     const stacked = await DataService.getItem(key);
-    if (stacked && stacked.some(s => s.reqId === id)) {
-      await DataService.setItem(key, stacked.filter(s => s.reqId !== id));
+    if (stacked && stacked.some(s => s && s.reqId === id)) {
+      await DataService.setItem(key, stacked.filter(s => s && s.reqId !== id));
     }
   }
   if(typeof renderHadragRequestsList === 'function') await renderHadragRequestsList();
@@ -5902,7 +9178,7 @@ async function renderHadragRequestsList() {
         <span style="font-weight: bold; width: 80px; color: #333;">יום ${HADRAG_DAY_LABELS[req.day]}</span>
         <span style="flex:1; text-align:right; padding-right: 15px; color: #000;">${escapeHtml(req.text)}</span>
         <span style="direction: ltr; font-weight: bold; color: #333; margin-left: 14px;">${req.startTime} - ${req.endTime}</span>
-        <button class="hipok-delete-btn" onclick="deleteHadragRequest('${req.id}')">✕</button>
+        <button class="hipok-delete-btn" onclick="unitDeleteListedRequest('hadrag', '${req.id}')">✕</button>
       </div>
     `;
   }).join('');
@@ -6009,11 +9285,24 @@ async function updatePlatoonGridConflictHighlight(tableIds, keyPrefix) {
   }
 }
 
+/** מרנדרת מחדש (בדיליי קצר) את שכבות ההתנגשות אחרי עריכת הגריד - פינוי/תפיסת משבצת משנה אם בקשה מוערמת עדיין בהתנגשות. */
+let _stackedRerenderTimer = null;
+function _scheduleStackedRerender() {
+  clearTimeout(_stackedRerenderTimer);
+  _stackedRerenderTimer = setTimeout(() => {
+    if (typeof renderStackedConflicts !== 'function') return;
+    if (document.getElementById('body-shekem')) renderStackedConflicts('shekem');
+    if (document.getElementById('body-chadrag')) renderStackedConflicts('hadrag');
+  }, 400);
+}
+
 function saveHadragTables() {
   const TABLE_IDS = ['body-chadrag', 'body-anafit8', 'body-anafit-bah', 'body-tavor'];
   TABLE_IDS.forEach(tableId => {
     const tbody = document.getElementById(tableId);
-    if (!tbody) return; 
+    if (!tbody) return;
+    // השבוע התחלף אבל הגריד עוד של השבוע הקודם (הטעינה לא הסתיימה): לא כותבים את תוכנו תחת מפתח השבוע החדש
+    if (_gridShownFor[tableId] !== currentWeek + '_' + currentYear) return; 
     
     const tableData = {};
     for(let r = 0; r < 36; r++) {
@@ -6036,9 +9325,12 @@ function saveHadragTables() {
         };
       }
     }
-    persist(`hadragData_${tableId}_week${currentWeek}_year${currentYear}`, tableData);
+    const savedKey = `hadragData_${tableId}_week${currentWeek}_year${currentYear}`;
+    if (_platoonLoadOk[savedKey] === false) { console.warn('hadrag grid not saved: its last read from the server failed', savedKey); return; }
+    persistIfChanged(savedKey, tableData);
   });
   updatePlatoonGridConflictHighlight(TABLE_IDS, 'hadragData');
+  _scheduleStackedRerender();
   if (typeof _recordUndoChange === 'function') _recordUndoChange();
 }
 
@@ -6087,11 +9379,14 @@ async function loadHadragTables(week, year) {
     const tableData = (typeof DataService !== 'undefined')
       ? await DataService.getItem(hKey)
       : JSON.parse(localStorage.getItem(hKey) || 'null');
+    if (_readFailedStrict(hKey)) { _platoonLoadOk[hKey] = false; continue; }   // לא נוגעים במסך ולא נשמר ממנו
+    _platoonLoadOk[hKey] = true;
 
     // אם כבר עברו לשבוע/שנה אחרים בזמן שהבקשה הזו הייתה באוויר - זורקים את התוצאה (ראו הערה
     // מקבילה ומפורטת ב-loadTableData). ממשיכים ללולאה הבאה, לא ל-tableId הבא בלבד - כי אם
     // שבוע אחד כבר לא רלוונטי, כל שאר הטבלאות בלולאה הזו גם לא יהיו רלוונטיות.
     if (week !== currentWeek || year !== currentYear) return;
+    _gridShownFor[tableId] = week + '_' + year;   // הגריד על המסך הוא של השבוע הזה - רק אז מותר לשמור ממנו
 
     // מדלגים על איפוס+אכלוס מחדש של הטבלה הזו אם הנתונים זהים למה שכבר מוצג - ראו
     // _renderDataChanged. בלי זה, כל 252 התאים נהרסים ונבנים מחדש (איפוס rowSpan/display/
@@ -6126,6 +9421,7 @@ async function loadHadragTables(week, year) {
     }
   }
   await updatePlatoonGridConflictHighlight(TABLE_IDS, 'hadragData');
+  if (typeof _renderRowSelection === 'function') _renderRowSelection();
 }
 
 /* =========================================================
@@ -6162,13 +9458,17 @@ async function saveShekemRequests(requests, week, year) {
  * @param {string} id - מזהה הבקשה
  */
 async function deleteShekemRequest(id) {
-  const requests = (await loadShekemRequests(currentWeek, currentYear)).filter(req => req.id !== id);
-  await saveShekemRequests(requests, currentWeek, currentYear);
+  const w = currentWeek, y = currentYear;
+  const loadedRequests = await _readListStrict(getShekemRequestsKey(w, y));
+  if (!loadedRequests) { _warnReadFailed(); return; }
+  const requests = loadedRequests.filter(req => req.id !== id);
+  _reassertDeleted.add(id);
+  await saveShekemRequests(requests, w, y);
   for (const tableId of _platoonTableIds('shekem')) {
-    const key = `shekemStacked_${tableId}_week${currentWeek}_year${currentYear}`;
+    const key = `shekemStacked_${tableId}_week${w}_year${y}`;
     const stacked = await DataService.getItem(key);
-    if (stacked && stacked.some(s => s.reqId === id)) {
-      await DataService.setItem(key, stacked.filter(s => s.reqId !== id));
+    if (stacked && stacked.some(s => s && s.reqId === id)) {
+      await DataService.setItem(key, stacked.filter(s => s && s.reqId !== id));
     }
   }
   if(typeof renderShekemRequestsList === 'function') await renderShekemRequestsList();
@@ -6215,7 +9515,7 @@ async function renderShekemRequestsList() {
         <span style="font-weight: bold; width: 80px; color: #333;">יום ${HADRAG_DAY_LABELS[req.day]}</span>
         <span style="flex:1; text-align:right; padding-right: 15px; color: #000;">${escapeHtml(req.text)}</span>
         <span style="direction: ltr; font-weight: bold; color: #333; margin-left: 14px;">${req.startTime} - ${req.endTime}</span>
-        <button class="hipok-delete-btn" onclick="deleteShekemRequest('${req.id}')">✕</button>
+        <button class="hipok-delete-btn" onclick="unitDeleteListedRequest('shekem', '${req.id}')">✕</button>
       </div>
     `;
   }).join('');
@@ -6229,7 +9529,8 @@ async function renderShekemRequestsList() {
  */
 function saveShekemTables() {
   const tbody = document.getElementById('body-shekem');
-  if (!tbody) return; 
+  if (!tbody) return;
+  if (_gridShownFor['body-shekem'] !== currentWeek + '_' + currentYear) return;   // הגריד עוד של השבוע הקודם - לא נשמר תחת השבוע החדש 
   
   const tableData = {};
   for(let r = 0; r < 36; r++) {
@@ -6252,8 +9553,11 @@ function saveShekemTables() {
       };
     }
   }
-  persist(`shekemData_body-shekem_week${currentWeek}_year${currentYear}`, tableData);
+  const savedShekemKey = `shekemData_body-shekem_week${currentWeek}_year${currentYear}`;
+  if (_platoonLoadOk[savedShekemKey] === false) { console.warn('shekem grid not saved: its last read from the server failed', savedShekemKey); return; }
+  persistIfChanged(savedShekemKey, tableData);
   updatePlatoonGridConflictHighlight(['body-shekem'], 'shekemData');
+  _scheduleStackedRerender();
   if (typeof _recordUndoChange === 'function') _recordUndoChange();
 }
 
@@ -6276,10 +9580,13 @@ async function loadShekemTables(week, year) {
   const tableData = (typeof DataService !== 'undefined')
     ? await DataService.getItem(sKey)
     : JSON.parse(localStorage.getItem(sKey) || 'null');
+  if (_readFailedStrict(sKey)) { _platoonLoadOk[sKey] = false; return; }   // לא נוגעים במסך ולא נשמר ממנו
+  _platoonLoadOk[sKey] = true;
 
   // אם כבר עברו לשבוע/שנה אחרים בזמן שהבקשה הזו הייתה באוויר - זורקים את התוצאה (ראו הערה
   // מקבילה ומפורטת ב-loadTableData).
   if (week !== currentWeek || year !== currentYear) return;
+  _gridShownFor['body-shekem'] = week + '_' + year;   // הגריד על המסך הוא של השבוע הזה - רק אז מותר לשמור ממנו
 
   // מדלגים על איפוס+אכלוס מחדש אם הנתונים זהים למה שכבר מוצג - ראו _renderDataChanged
   // (אותה הערה כמו ב-loadHadragTables - זו הסיבה ש"טבלת השק"ם" עדיין המשיכה "לרצד" כל כמה
@@ -6310,6 +9617,7 @@ async function loadShekemTables(week, year) {
     }
   }
   await updatePlatoonGridConflictHighlight(['body-shekem'], 'shekemData');
+  if (typeof _renderRowSelection === 'function') _renderRowSelection();
 }
 
 /* =========================================================
@@ -6494,6 +9802,22 @@ window.addEventListener('blur', stopDragging);
 /* ================================
    אתחול (בעת עליית העמוד)
 ================================ */
+/** מנהל ששינה את ההרשאה (למשל עמודות) - טוענים מחדש את העמוד עם ההרשאה העדכנית, בלי לקטוע הקלדה */
+function _syncPermissionsFromServer() {
+  if (typeof AUTH === 'undefined' || !AUTH.syncSessionWithUsers) return;
+  AUTH.syncSessionWithUsers().then(changed => {
+    if (!changed) return;
+    applyPermissions();
+    const reload = () => {
+      const active = document.activeElement;
+      if (_unitFlushBusy > 0 || (active && ['INPUT', 'TEXTAREA'].includes(active.tagName))) { setTimeout(reload, 2000); return; }
+      window.location.reload();
+    };
+    reload();
+  }).catch(() => {});
+}
+let _permissionSyncCycle = 0;
+
 window.onload = function () {
   // שומר כניסה: ללא סשן פעיל - הפניה למסך ההתחברות (אפיון חלק 3)
   if (typeof AUTH !== 'undefined' && !AUTH.requireAuth()) return;
@@ -6520,6 +9844,7 @@ window.onload = function () {
   // הפנימי של העמוד. לכן צריך להחיל שוב את הסימון אחרי שהניווט המשותף עלה מחדש.
   if (typeof updateCategoryView === 'function') updateCategoryView();
   applyPermissions();
+  _syncPermissionsFromServer();
   initTableListeners();
   initTopicExpansion();
   initDynamicRows();
@@ -6528,6 +9853,7 @@ window.onload = function () {
   Promise.resolve(updateUIForWeek()).then(() => {
     if (typeof resetUndoHistory === 'function') resetUndoHistory();
     applyPermissions();
+    Object.keys(_unitPending).forEach(k => _flushUnitKey(k));
   });
 
   if (typeof DataService !== 'undefined') {
@@ -6535,6 +9861,7 @@ window.onload = function () {
       // מרכז ההתראות (🔔) לא נוגע בשדות עריכה בכלל, אז מרעננים אותו תמיד בכל מחזור - גם
       // כשהמשתמש באמצע הקלדה בטבלה אחרת (בניגוד ל-updateUIForWeek למטה, שנדחית במקרה הזה).
       if (typeof refreshNotifications === 'function') await refreshNotifications();
+      if (++_permissionSyncCycle % 12 === 0) _syncPermissionsFromServer();
 
       // מרעננים גם את מטמון הנתונים המפורסמים של טבלאות המשנה (ראו הערה ליד הפונקציה) - זה
       // רק מעדכן ערכים במפתח localStorage, לא בונה מחדש DOM, אז בטוח לבצע גם תוך כדי הקלדה.
@@ -6542,6 +9869,7 @@ window.onload = function () {
         await refreshSubTablePublishedCache();
         if (document.getElementById('keshertable')) checkRequirementChanges('keshertable');
         if (document.getElementById('optictable')) checkRequirementChanges('optictable');
+        checkModieinRequirementChanges();
       }
       if (typeof refreshRowListsCache === 'function') await refreshRowListsCache();
 
@@ -6552,7 +9880,9 @@ window.onload = function () {
       // הזה כל עוד יש פוקוס בתוך שדה עריכה כלשהו - הריענון הבא (בעוד כמה שניות) ישלים את
       // הסנכרון ברגע שהמשתמש יעזוב את השדה (אפיון QA).
       const active = document.activeElement;
-      const isEditingField = active && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName);
+      // שדה שעה (.clock24) הוא לקריאה בלבד ונבחר בעזרת השעון - אין הקלדה שהרענון יכול לקטוע, והפוקוס נשאר עליו אחרי סגירת השעון
+      const isEditingField = active && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName)
+        && !(active.classList && active.classList.contains('clock24'));
       if (isEditingField) return;
 
       // אותה בעיה בדיוק קיימת כשתפריט הקליק-הימני של חדר"ג/שק"ם פתוח (או שגרירה/שינוי-גודל
@@ -6577,6 +9907,7 @@ window.onload = function () {
         || (typeof reqGridDragMode !== 'undefined' && reqGridDragMode)
         || hasUnsavedReqGridBlocks;
       if (isContextMenuOpen || isGridInteractionActive) return;
+      if (_rowSaveBlock) return;   // השבוע המוצג נכתב עכשיו מחדש (הוספה/מחיקת אמצעי) - הרענון הבא ישלים
 
       await updateUIForWeek();
     });
@@ -6588,6 +9919,7 @@ window.onload = function () {
   window.addEventListener('storage', () => {
     checkRequirementChanges('keshertable');
     checkRequirementChanges('optictable');
+    checkModieinRequirementChanges();
     // הרחבה: נותנת נדנוד חי גם לחדר"ג/שק"ם/סטטוס ההפצה כשטאב אחר (אותו דפדפן) שינה נתונים -
     // בלי לטעון מחדש את הגריד הניתן לעריכה (שעלול לדרוס עריכה פעילה באמצע), רק מרעננת
     // תצוגות קריאה-בלבד (רשימות ממתינות) וסממנים (כפתור הפצה, התראות).
@@ -6758,7 +10090,8 @@ function _captureReqGridState() {
   if (typeof hadragStagedBlocks === 'undefined') return null;
   return {
     hadrag: hadragStagedBlocks.map(b => ({ ...b })),
-    shekem: shekemStagedBlocks.map(b => ({ ...b }))
+    shekem: shekemStagedBlocks.map(b => ({ ...b })),
+    cancelled: { hadrag: unitCancelled.hadrag.map(e => ({ ...e })), shekem: unitCancelled.shekem.map(e => ({ ...e })) }
   };
 }
 
@@ -6766,11 +10099,14 @@ function _applyReqGridState(state) {
   if (!state || typeof hadragStagedBlocks === 'undefined') return false;
   const newHadrag = state.hadrag || [];
   const newShekem = state.shekem || [];
+  const newCancelled = state.cancelled || { hadrag: [], shekem: [] };
   const changed = JSON.stringify(hadragStagedBlocks) !== JSON.stringify(newHadrag)
-    || JSON.stringify(shekemStagedBlocks) !== JSON.stringify(newShekem);
+    || JSON.stringify(shekemStagedBlocks) !== JSON.stringify(newShekem)
+    || JSON.stringify(unitCancelled) !== JSON.stringify(newCancelled);
   if (changed) {
     hadragStagedBlocks = newHadrag.map(b => ({ ...b }));
     shekemStagedBlocks = newShekem.map(b => ({ ...b }));
+    unitCancelled = { hadrag: newCancelled.hadrag.map(e => ({ ...e })), shekem: newCancelled.shekem.map(e => ({ ...e })) };
     if (typeof paintUnitRequestGrid === 'function') {
       paintUnitRequestGrid('hadrag');
       paintUnitRequestGrid('shekem');
@@ -6798,11 +10134,16 @@ function _applyUndoState(state) {
   Object.keys(state.fields || {}).forEach(key => {
     const el = fieldMap.get(key);
     // אם השדה כבר לא קיים (השורה נמחקה בינתיים) - מדלגים עליו בלבד, לא נכשלים על כל הפעולה.
-    if (el && el.value !== state.fields[key]) {
+    if (el && el.value !== state.fields[key] && !(isColumnMode() && el.readOnly)) {
       el.value = state.fields[key];
       el.dispatchEvent(new Event('input', { bubbles: true }));
     }
   });
+  if (isColumnMode()) {
+    if (typeof _applyReqGridState === 'function') _applyReqGridState(state.reqGrid);
+    _undoSuppressed = false;
+    return true;
+  }
   const gridTables = Object.keys(state.grid || {});
   gridTables.forEach(tbodyId => _applyGridState(tbodyId, state.grid[tbodyId]));
   _applyRequestsState(state.requests);
@@ -6823,6 +10164,24 @@ function _applyUndoState(state) {
 }
 
 // מאפסת את ההיסטוריה ומגדירה את מצב הבסיס הנוכחי (נקרא בעת מעבר שבוע/טעינה).
+/**
+ * ערכים שהטעינה שינתה (למשל מה שמישהו אחר כתב) אינם פעולה של המשתמש: מעדכנים אותם בכל מצבי הביטול, כך שביטול
+ * לא יחזיר ערך ישן של אחר - אלא את הפעולה האחרונה של המשתמש עצמו.
+ */
+function _syncUndoWithLoad(before) {
+  if (!_undoCurrentState || !_undoCurrentState.fields) return;
+  const changed = Array.from(before.keys()).filter(input => input.value !== before.get(input));
+  if (!changed.length) return;
+  const keyOf = new Map();
+  _getUndoFieldMap().forEach((el, k) => keyOf.set(el, k));
+  const states = [_undoCurrentState].concat(_undoStack, _redoStack);
+  changed.forEach(input => {
+    const k = keyOf.get(input);
+    if (k === undefined) return;
+    states.forEach(st => { if (st && st.fields && k in st.fields) st.fields[k] = input.value; });
+  });
+}
+
 function resetUndoHistory() {
   _undoStack = [];
   _redoStack = [];
@@ -6913,6 +10272,444 @@ document.addEventListener('keydown', (e) => {
 });
 
 /* =========================================================
+   ניווט בין תאי הטבלאות עם חיצי המקלדת (קשר/אופטיקה/מודיעין/דרישות יחידה).
+   - ↑ / ↓ : לתא שמעל/מתחת באותה עמודה (מדלגים על שורות שאין בהן תא קלט בעמודה הזו).
+   - ← / → : לתא הסמוך באותו כיוון חזותי (בטבלה RTL החץ השמאלי הולך לתא הבא ב-DOM).
+     כשהסמן באמצע טקסט החץ מזיז את הסמן כרגיל, ורק כשהסמן כבר בקצה (או כשהתא ריק) עוברים תא.
+   - תא שהגענו אליו בחץ נבחר במלואו (כמו באקסל): החץ הבא עובר ישר הלאה, והקלדה מחליפה את הערך.
+   מעדכן גם את מצב הבחירה המרובה (_msTable/_msAnchor) כך שהעתק/הדבק ממשיכים מהתא החדש.
+========================================================= */
+let _arrowNavFreshEl = null;   // התא שנבחר במלואו בעקבות ניווט בחץ
+
+['input', 'mousedown'].forEach(evt => document.addEventListener(evt, () => { _arrowNavFreshEl = null; }, true));
+
+function _arrowNavFocus(target, table) {
+  const coord = _cellCoord(target);
+  _msTable = table; _msRowMode = false;
+  _msAnchor = { r: coord.r, c: coord.c };
+  _msFocus = { r: coord.r, c: coord.c };
+  _clearRangeHighlight();
+  target.focus();
+  try { target.select(); } catch (err) { /* שדה שאינו תומך בבחירה */ }
+  _arrowNavFreshEl = target;
+  if (target.scrollIntoView) target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function _arrowNavVertical(inp, table, dir) {
+  const tr = inp.closest('tr');
+  const td = inp.closest('td');
+  const rows = Array.from(tr.parentElement.rows);
+  let r = rows.indexOf(tr) + dir;
+  for (; r >= 0 && r < rows.length; r += dir) {
+    const cell = rows[r].cells[td.cellIndex];
+    const cand = cell ? cell.querySelector('.cell-input') : null;
+    if (cand) { _arrowNavFocus(cand, table); return true; }
+  }
+  return false;
+}
+
+function _arrowNavHorizontal(inp, table, forwardInDom) {
+  const tr = inp.closest('tr');
+  const inputs = Array.from(tr.querySelectorAll('.cell-input'));
+  const next = inputs[inputs.indexOf(inp) + (forwardInDom ? 1 : -1)];
+  if (!next) return false;
+  _arrowNavFocus(next, table);
+  return true;
+}
+
+document.addEventListener('keydown', (e) => {
+  const key = e.key;
+  const isVert = key === 'ArrowUp' || key === 'ArrowDown';
+  const isHoriz = key === 'ArrowLeft' || key === 'ArrowRight';
+  if (!isVert && !isHoriz) return;
+  if (e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
+  const inp = e.target;
+  if (!_isGridInput(inp)) return;
+  const table = inp.closest('table');
+  if (!table || !_isGridTable(table) || !inp.closest('tr') || !inp.closest('td')) return;
+
+  const fresh = _arrowNavFreshEl === inp;
+  const val = inp.value || '';
+
+  // Shift+חץ: הרחבת טווח משבצות נבחר (להעתקה / מחיקה). כשהסמן באמצע טקסט - נשאר בחירת טקסט רגילה.
+  if (e.shiftKey) {
+    const rangeActive = _hasSelection() && _msTable === table && !_msRowMode;
+    if (!(fresh || val === '' || rangeActive)) return;
+    if (!rangeActive) {
+      const cur = _cellCoord(inp);
+      _msTable = table; _msRowMode = false;
+      _msAnchor = { r: cur.r, c: cur.c };
+      _msFocus = { r: cur.r, c: cur.c };
+    }
+    const tbody = table.tBodies[0];
+    let { r, c } = _msFocus;
+    const rtlShift = getComputedStyle(table).direction === 'rtl';
+    if (key === 'ArrowUp') r = Math.max(0, r - 1);
+    else if (key === 'ArrowDown') r = Math.min(tbody.rows.length - 1, r + 1);
+    else c += ((key === 'ArrowLeft') === rtlShift) ? 1 : -1;
+    const rowInputs = tbody.rows[r] ? tbody.rows[r].querySelectorAll('.cell-input').length : 0;
+    c = Math.max(0, Math.min(Math.max(0, rowInputs - 1), c));
+    _msFocus = { r, c };
+    _applyRangeHighlight();
+    const focusInp = _inputAt(tbody, r, c);
+    if (focusInp && focusInp.scrollIntoView) focusInp.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    e.preventDefault();
+    return;
+  }
+
+  if (isVert) {
+    const dir = key === 'ArrowUp' ? -1 : 1;
+    if (inp.tagName === 'TEXTAREA' && !fresh && val !== '') {
+      // תיבת טקסט מרובת שורות (נושא שבוע): עוברים תא רק כשהסמן בתחילת/סוף הטקסט או שהטקסט קצר ושורה אחת
+      const s = inp.selectionStart, en = inp.selectionEnd;
+      const oneLine = val.length < 18 && val.indexOf('\n') === -1;
+      const atEdge = dir < 0 ? (s === 0 && en === 0) : (s === val.length && en === val.length);
+      if (!oneLine && !atEdge) return;
+    }
+    if (_arrowNavVertical(inp, table, dir)) e.preventDefault();
+    return;
+  }
+
+  // אופקי: בטבלת RTL החץ השמאלי -> התא הבא ב-DOM
+  const rtl = getComputedStyle(table).direction === 'rtl';
+  const forwardInDom = (key === 'ArrowLeft') === rtl;
+  if (fresh || val === '') {
+    if (_arrowNavHorizontal(inp, table, forwardInDom)) e.preventDefault();
+    return;
+  }
+  // יש טקסט והסמן עשוי להיות באמצעו: נותנים לדפדפן להזיז את הסמן, ואם הוא לא זז (קצה הטקסט) עוברים תא
+  const before = [inp.selectionStart, inp.selectionEnd];
+  setTimeout(() => {
+    if (document.activeElement !== inp) return;
+    if (inp.selectionStart === before[0] && inp.selectionEnd === before[1]) {
+      _arrowNavHorizontal(inp, table, forwardInDom);
+    }
+  }, 0);
+});
+
+/* =========================================================
+   נוחות בסגנון אקסל (ואפילו יותר): קיצורי מקלדת, מילוי, סיכום בחירה, הדגשת מיקום, נוסחאות.
+   פועל על טבלאות הגריד (קשר/אופטיקה/מודיעין/דרישות יחידה) בלבד - לא על חדר"ג/שק"ם.
+========================================================= */
+
+function _gridCtx(el) {
+  if (!_isGridInput(el)) return null;
+  const table = el.closest('table');
+  if (!table || !_isGridTable(table) || !el.closest('tr') || !el.closest('td')) return null;
+  return { inp: el, table };
+}
+
+/**
+ * מציבה ערכים בכמה שדות כפעולה אחת: כל שדה מפעיל את אותם מאזיני input כמו הקלדה רגילה (חישובים,
+ * סימוני שינוי, ביטול/ביצוע-חוזר), אבל השמירה מול השרת מתבצעת פעם אחת בסוף.
+ * @param {Array<{inp: HTMLInputElement, value: string}>} pairs
+ */
+async function _bulkSetValues(pairs) {
+  const todo = pairs.filter(p => p.inp && !p.inp.readOnly && !p.inp.disabled && p.inp.value !== p.value);
+  if (!todo.length) return false;
+  _bulkClearing = true; _bulkSavePending = false; _bulkPubCache = {};
+  try {
+    todo.forEach(p => {
+      p.inp.value = p.value;
+      p.inp.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  } finally {
+    _bulkClearing = false;
+    _bulkPubCache = null;
+  }
+  await saveCurrentWeek();
+  return true;
+}
+
+/* ---------- Enter / Shift+Enter: מעבר למשבצת שמתחת / מעל (כמו באקסל) ---------- */
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
+  const ctx = _gridCtx(e.target);
+  if (!ctx || ctx.inp.tagName === 'TEXTAREA') return; // בתיבת טקסט רב-שורתית Enter נשאר ירידת שורה
+  e.preventDefault();
+  _arrowNavVertical(ctx.inp, ctx.table, e.shiftKey ? -1 : 1);
+});
+
+/* ---------- Ctrl+D מילוי כלפי מטה, Ctrl+R מילוי הצידה ---------- */
+document.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+  const isD = e.code === 'KeyD', isR = e.code === 'KeyR';
+  if (!isD && !isR) return;
+  const ctx = _gridCtx(e.target);
+  if (!ctx) return;
+  e.preventDefault();
+  if (isReadOnlyMode()) return;
+  const { inp, table } = ctx;
+  const tbody = table.tBodies[0];
+  let r1, r2, c1, c2;
+  if (_hasSelection() && _msTable === table) ({ r1, r2, c1, c2 } = _rangeBounds());
+  else { const cur = _cellCoord(inp); r1 = r2 = cur.r; c1 = c2 = cur.c; }
+  const pairs = [];
+  if (isD) {
+    if (r1 === r2) {            // תא בודד: מעתיקים מהתא שמעליו
+      if (r1 === 0) return;
+      for (let c = c1; c <= c2; c++) { const src = _inputAt(tbody, r1 - 1, c), dst = _inputAt(tbody, r1, c); if (src && dst) pairs.push({ inp: dst, value: src.value }); }
+    } else {                    // טווח: השורה העליונה מתפשטת מטה
+      for (let c = c1; c <= c2; c++) {
+        const src = _inputAt(tbody, r1, c);
+        if (!src) continue;
+        for (let r = r1 + 1; r <= r2; r++) { const dst = _inputAt(tbody, r, c); if (dst) pairs.push({ inp: dst, value: src.value }); }
+      }
+    }
+  } else {
+    // "ימינה" לפי הכיוון החזותי: בטבלת RTL העמודה השמאלית ביותר היא בעלת האינדקס הגבוה
+    const rtl = getComputedStyle(table).direction === 'rtl';
+    if (c1 === c2) {            // תא בודד: מעתיקים מהתא שמשמאלו (חזותית)
+      const srcC = rtl ? c1 + 1 : c1 - 1;
+      if (srcC < 0) return;
+      for (let r = r1; r <= r2; r++) { const src = _inputAt(tbody, r, srcC), dst = _inputAt(tbody, r, c1); if (src && dst) pairs.push({ inp: dst, value: src.value }); }
+    } else {
+      const srcC = rtl ? c2 : c1;
+      for (let r = r1; r <= r2; r++) {
+        const src = _inputAt(tbody, r, srcC);
+        if (!src) continue;
+        for (let c = c1; c <= c2; c++) { if (c === srcC) continue; const dst = _inputAt(tbody, r, c); if (dst) pairs.push({ inp: dst, value: src.value }); }
+      }
+    }
+  }
+  _bulkSetValues(pairs);
+});
+
+/* ---------- Ctrl+חץ: קפיצה לקצה בלוק הנתונים (כמו באקסל); Ctrl+Home / Ctrl+End ---------- */
+document.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+  const k = e.key;
+  if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(k)) return;
+  const ctx = _gridCtx(e.target);
+  if (!ctx) return;
+  const { inp, table } = ctx;
+  const tbody = table.tBodies[0];
+  const cur = _cellCoord(inp);
+  const rowCount = tbody.rows.length;
+  e.preventDefault();
+
+  if (k === 'Home' || k === 'End') {
+    const r = k === 'Home' ? 0 : rowCount - 1;
+    const n = tbody.rows[r].querySelectorAll('.cell-input').length;
+    const target = _inputAt(tbody, r, k === 'Home' ? 0 : n - 1);
+    if (target) _arrowNavFocus(target, table);
+    return;
+  }
+  const filled = (r, c) => { const i = _inputAt(tbody, r, c); return !!(i && i.value.trim() !== ''); };
+  const rtl = getComputedStyle(table).direction === 'rtl';
+  let step, lim, at, isRow;
+  if (k === 'ArrowUp' || k === 'ArrowDown') {
+    isRow = true; step = k === 'ArrowUp' ? -1 : 1; lim = rowCount; at = (i) => filled(i, cur.c);
+  } else {
+    isRow = false; step = ((k === 'ArrowLeft') === rtl) ? 1 : -1;
+    lim = tbody.rows[cur.r].querySelectorAll('.cell-input').length; at = (i) => filled(cur.r, i);
+  }
+  const start = isRow ? cur.r : cur.c;
+  const inRange = (i) => i >= 0 && i < lim;
+  let i = start + step;
+  if (!inRange(i)) return;
+  if (at(start) && at(i)) { while (inRange(i + step) && at(i + step)) i += step; }
+  else { while (inRange(i) && !at(i)) i += step; if (!inRange(i)) i = step > 0 ? lim - 1 : 0; }
+  const target = isRow ? _inputAt(tbody, i, cur.c) : _inputAt(tbody, cur.r, i);
+  if (target) _arrowNavFocus(target, table);
+});
+
+/* ---------- Ctrl+A: בחירת כל משבצות הטבלה (כשלא באמצע עריכת טקסט) ---------- */
+document.addEventListener('keydown', (e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.code !== 'KeyA') return;
+  const ctx = _gridCtx(e.target);
+  if (!ctx) return;
+  const { inp, table } = ctx;
+  const rangeActive = _hasSelection() && _msTable === table;
+  if (!(_arrowNavFreshEl === inp || (inp.value || '') === '' || rangeActive)) return; // יש טקסט בתא: בחירת טקסט רגילה
+  const tbody = table.tBodies[0];
+  _msTable = table; _msRowMode = false;
+  _msAnchor = { r: 0, c: 0 };
+  _msFocus = { r: tbody.rows.length - 1, c: Math.max(0, _maxCols(tbody) - 1) };
+  _applyRangeHighlight();
+  e.preventDefault();
+});
+
+/* ---------- הדבקת ערך בודד על טווח נבחר ממלאת את כולו (כמו באקסל) ---------- */
+document.addEventListener('paste', (e) => {
+  if (isReadOnlyMode() || !_hasSelection() || !_msTable) return;
+  const text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+  if (!text || text.indexOf('\t') >= 0 || text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0) return;
+  const t = e.target;
+  const inSameGrid = _isGridInput(t) && t.closest('table') === _msTable;
+  if (!inSameGrid && t !== document.body && t !== document.documentElement) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  const tbody = _msTable.tBodies[0];
+  const { r1, r2, c1, c2 } = _rangeBounds();
+  const pairs = [];
+  for (let r = r1; r <= r2; r++) for (let c = c1; c <= c2; c++) { const i = _inputAt(tbody, r, c); if (i) pairs.push({ inp: i, value: text }); }
+  _bulkSetValues(pairs);
+}, true);
+
+/* ---------- סיכום הבחירה (כמו שורת המצב של אקסל): ספירה / סכום / ממוצע / מינימום / מקסימום ---------- */
+function _fmtNum(n) { return String(Math.round(n * 100) / 100); }
+
+function _updateSelectionSummary() {
+  let el = document.getElementById('sel-summary');
+  if (!_hasSelection() || !_msTable || !document.body.contains(_msTable)) {
+    if (el) el.style.display = 'none';
+    return;
+  }
+  const tbody = _msTable.tBodies[0];
+  const { r1, r2, c1, c2 } = _rangeBounds();
+  let cells = 0, nums = [];
+  for (let r = r1; r <= r2; r++) for (let c = c1; c <= c2; c++) {
+    const inp = _inputAt(tbody, r, c);
+    if (!inp) continue;
+    cells++;
+    const v = String(inp.value).trim();
+    if (v !== '' && !isNaN(Number(v))) nums.push(Number(v));
+  }
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'sel-summary';
+    el.className = 'sel-summary';
+    document.body.appendChild(el);
+  }
+  let html = `<b>${cells}</b> משבצות`;
+  if (nums.length) {
+    const sum = nums.reduce((a, b) => a + b, 0);
+    html += ` · סכום <b>${_fmtNum(sum)}</b> · ממוצע <b>${_fmtNum(sum / nums.length)}</b> · מינ׳ <b>${_fmtNum(Math.min(...nums))}</b> · מקס׳ <b>${_fmtNum(Math.max(...nums))}</b> · מספריות <b>${nums.length}</b>`;
+  }
+  el.innerHTML = html;
+  el.style.display = 'block';
+}
+document.addEventListener('input', () => {
+  const el = document.getElementById('sel-summary');
+  if (el && el.style.display !== 'none') _updateSelectionSummary();
+});
+
+/* ---------- הדגשת המיקום: כותרת העמודה ושם השורה של המשבצת הפעילה ---------- */
+function _clearFocusCrosshair() {
+  document.querySelectorAll('.hl-col, .hl-row').forEach(el => el.classList.remove('hl-col', 'hl-row'));
+}
+document.addEventListener('focusin', (e) => {
+  _clearFocusCrosshair();
+  const ctx = _gridCtx(e.target);
+  if (!ctx) return;
+  const td = ctx.inp.closest('td'), tr = ctx.inp.closest('tr');
+  const headRows = ctx.table.tHead ? ctx.table.tHead.rows : [];
+  if (headRows.length) {
+    const th = headRows[headRows.length - 1].cells[td.cellIndex];
+    if (th) th.classList.add('hl-col');
+  }
+  const nameCell = tr.cells[0];
+  if (nameCell && nameCell !== td && !nameCell.querySelector('.cell-input')) nameCell.classList.add('hl-row');
+});
+document.addEventListener('focusout', (e) => { if (_isGridInput(e.target)) _clearFocusCrosshair(); });
+
+/* ---------- בחירת עמודה שלמה בלחיצה על הכותרת (טבלאות קשר/אופטיקה) ---------- */
+document.addEventListener('click', (e) => {
+  const th = e.target.closest && e.target.closest('thead th');
+  if (!th || e.target.closest('button, input, a, textarea')) return;
+  const table = th.closest('table');
+  const desc = table ? _coDesc(table.id) : null;
+  if (!desc || !(desc.kind === 'master' || desc.kind === 'unit')) return;
+  if (th.parentElement !== table.tHead.rows[table.tHead.rows.length - 1]) return; // שורת שמות העמודות בלבד
+  const tbody = table.tBodies[0];
+  const dataRows = Array.from(tbody.rows).map((tr, i) => ({ tr, i }))
+    .filter(o => !o.tr.classList.contains('topic-row') && !o.tr.classList.contains('special-note-row'));
+  if (!dataRows.length) return;
+  const inputTds = Array.from(dataRows[0].tr.cells).filter(td => td.querySelector('.cell-input'));
+  const idx = inputTds.findIndex(td => td.cellIndex === th.cellIndex);
+  if (idx < 0) return;
+  _msTable = table; _msRowMode = false;
+  _msAnchor = { r: dataRows[0].i, c: idx };
+  _msFocus = { r: dataRows[dataRows.length - 1].i, c: idx };
+  _applyRangeHighlight();
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+});
+
+/* ---------- נוסחאות פשוטות: מקלידים =5+3*2 ובעזיבת התא מתקבלת התוצאה (קשר/אופטיקה) ---------- */
+function _evalFormula(src) {
+  const s = String(src).replace(/\s+/g, '');
+  if (!s || !/^[0-9+\-*/().,]+$/.test(s)) return null;
+  const str = s.replace(/,/g, '.');
+  let i = 0;
+  const peek = () => str[i];
+  function number() {
+    const m = /^\d+(\.\d+)?|^\.\d+/.exec(str.slice(i));
+    if (!m) throw new Error('num');
+    i += m[0].length;
+    return parseFloat(m[0]);
+  }
+  function factor() {
+    if (peek() === '-') { i++; return -factor(); }
+    if (peek() === '+') { i++; return factor(); }
+    if (peek() === '(') { i++; const v = expr(); if (peek() !== ')') throw new Error('paren'); i++; return v; }
+    return number();
+  }
+  function term() {
+    let v = factor();
+    while (peek() === '*' || peek() === '/') {
+      const op = str[i++];
+      const r = factor();
+      v = op === '*' ? v * r : v / r;
+    }
+    return v;
+  }
+  function expr() {
+    let v = term();
+    while (peek() === '+' || peek() === '-') {
+      const op = str[i++];
+      const r = term();
+      v = op === '+' ? v + r : v - r;
+    }
+    return v;
+  }
+  try {
+    const v = expr();
+    if (i !== str.length || !isFinite(v)) return null;
+    return v;
+  } catch (err) { return null; }
+}
+
+document.addEventListener('change', (e) => {
+  const inp = e.target;
+  const ctx = _gridCtx(inp);
+  if (!ctx || inp.tagName !== 'INPUT' || inp.readOnly) return;
+  const desc = _coDesc(ctx.table.id);
+  if (!desc || !(desc.kind === 'master' || desc.kind === 'unit')) return; // נוסחאות רק בטבלאות המספריות
+  const v = String(inp.value).trim();
+  if (v[0] !== '=') return;
+  const res = _evalFormula(v.slice(1));
+  if (res === null) return; // ביטוי לא תקין - נשאר כטקסט (ומסומן כלא-מספרי בחישוב)
+  inp.value = _fmtNum(res);
+  inp.dispatchEvent(new Event('input', { bubbles: true }));
+});
+
+/* ---------- חלון עזרה: כל הקיצורים ---------- */
+function openShortcutsHelp() {
+  const rows = [
+    ['← → ↑ ↓', 'מעבר בין משבצות (בקצה הטקסט / במשבצת ריקה)'],
+    ['Enter / Shift+Enter', 'מעבר למשבצת שמתחת / מעל'],
+    ['Tab / Shift+Tab', 'מעבר למשבצת הבאה / הקודמת'],
+    ['Shift + חצים', 'הרחבת בחירה של כמה משבצות (גם גרירה עם העכבר, או Shift+קליק)'],
+    ['לחיצה על שם שורה / כותרת עמודה', 'בחירת שורה / עמודה שלמה'],
+    ['Ctrl+A', 'בחירת כל משבצות הטבלה'],
+    ['Delete / Backspace', 'מחיקת כל המשבצות שנבחרו'],
+    ['Ctrl+D', 'מילוי כלפי מטה (מהשורה העליונה של הבחירה, או מהתא שמעל)'],
+    ['Ctrl+R', 'מילוי הצידה (מהתא השמאלי בבחירה, או מהתא שמשמאל)'],
+    ['Ctrl+C / Ctrl+X / Ctrl+V', 'העתקה / גזירה / הדבקה (גם מ-Excel ואליו); הדבקת ערך אחד על בחירה ממלאת את כולה'],
+    ['Ctrl + חצים', 'קפיצה לקצה בלוק הנתונים; Ctrl+Home / Ctrl+End לתחילת / סוף הטבלה'],
+    ['=5+3*2', 'נוסחה פשוטה בקשר/אופטיקה: בעזיבת התא מתקבלת התוצאה'],
+    ['Ctrl+Z / Ctrl+Y', 'ביטול / ביצוע חוזר'],
+    ['Esc', 'ביטול הבחירה']
+  ];
+  _coOpenModal(`
+    <h3 class="co-modal-title">⌨️ קיצורי מקלדת בטבלאות</h3>
+    <p class="co-modal-sub">בחירת כמה משבצות מציגה בתחתית המסך ספירה, סכום וממוצע.</p>
+    <table class="shortcuts-table">${rows.map(r => `<tr><td class="sc-key">${escapeHtml(r[0])}</td><td>${escapeHtml(r[1])}</td></tr>`).join('')}</table>
+  `);
+}
+
+/* =========================================================
    בחירה מרובה + העתק/הדבק בלוק (אפיון 1.3)
    פועל על טבלאות גריד (.cell-input) בלבד - לא על טבלאות המיזוג (חדר"ג/שק"ם).
    משתמש באירועי copy/paste האמיתיים -> יציב, ומאפשר גם העתקה מ/אל Excel.
@@ -6957,6 +10754,8 @@ function _maxCols(tbody) {
 }
 function _clearRangeHighlight() {
   document.querySelectorAll('td.range-selected').forEach(td => td.classList.remove('range-selected'));
+  const sum = document.getElementById('sel-summary');
+  if (sum) sum.style.display = 'none';
 }
 function _rangeBounds() {
   const tbody = _msTable.tBodies[0];
@@ -6981,6 +10780,7 @@ function _applyRangeHighlight() {
       if (nameCell) nameCell.classList.add('range-selected');
     }
   }
+  if (typeof _updateSelectionSummary === 'function') _updateSelectionSummary();
 }
 function _hasSelection() {
   if (!_msTable || !_msAnchor || !_msFocus) return false;
@@ -7112,6 +10912,46 @@ document.addEventListener('copy', (e) => {
   }
 });
 
+/**
+ * מוחקת את תוכן כל המשבצות בטווח הנבחר (גרירה / Shift+קליק / Shift+חץ / בחירת שורות) - אותה פעולה כמו
+ * מחיקת ערך בכל משבצת בנפרד (חישובים, סימוני שינוי, ביטול/ביצוע-חוזר), אבל עם שמירה אחת בסוף.
+ * שדות לקריאה בלבד לא נמחקים.
+ */
+async function _clearSelectedRange() {
+  if (!_hasSelection() || isReadOnlyMode()) return false;
+  const tbody = _msTable.tBodies[0];
+  const { r1, r2, c1, c2 } = _rangeBounds();
+  const inputs = [];
+  for (let r = r1; r <= r2; r++) {
+    for (let c = c1; c <= c2; c++) {
+      const inp = _inputAt(tbody, r, c);
+      if (inp && !inp.readOnly && !inp.disabled && inp.value !== '') inputs.push(inp);
+    }
+  }
+  // הטווח קורס לתא אחד (שורות עשויות להימחק אוטומטית בטבלאות דינמיות כשהן מתרוקנות)
+  _msAnchor = { r: r1, c: c1 }; _msFocus = { r: r1, c: c1 }; _msRowMode = false;
+  _clearRangeHighlight();
+  if (!inputs.length) return true;
+  await _bulkSetValues(inputs.map(inp => ({ inp, value: '' })));
+  return true;
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
+  if (e.key === 'Escape' && _hasSelection()) {
+    _msAnchor = _msFocus; _msRowMode = false; _clearRangeHighlight();
+    return;
+  }
+  if (e.key !== 'Delete' && e.key !== 'Backspace') return;
+  if (!_hasSelection() || !_msTable || !document.body.contains(_msTable)) return;
+  // רק כשהמיקוד בתא של אותה טבלה (או בלי מיקוד כלל, אחרי בחירה בגרירה/בחירת שורות) - לא כשמקלידים בשדה אחר
+  const t = e.target;
+  const inSameGrid = _isGridInput(t) && t.closest('table') === _msTable;
+  if (!inSameGrid && t !== document.body && t !== document.documentElement) return;
+  e.preventDefault();
+  _clearSelectedRange();
+});
+
 document.addEventListener('cut', (e) => {
   if (isReadOnlyMode()) return;
   if (!_hasSelection()) return;
@@ -7119,14 +10959,8 @@ document.addEventListener('cut', (e) => {
   _blockClipboard = block;
   const tsv = _blockToTsv(block);
   if (e.clipboardData) { e.clipboardData.setData('text/plain', tsv); e.preventDefault(); }
-  // ניקוי התאים שנגזרו
-  const tbody = _msTable.tBodies[0];
-  for (let i = 0; i < block.length; i++) {
-    for (let j = 0; j < block[i].length; j++) {
-      const inp = _inputAt(tbody, startR + i, startC + j);
-      if (inp) { inp.value = ''; inp.dispatchEvent(new Event('input', { bubbles: true })); }
-    }
-  }
+  // ניקוי התאים שנגזרו - באותה פעולה מרוכזת (שמירה אחת) כמו מחיקת טווח
+  _clearSelectedRange();
 });
 
 // אירוע הדבקה אמיתי - מפרק TSV (גם מ-Excel) או משתמש בבלוק הפנימי
@@ -7203,7 +11037,7 @@ document.addEventListener('paste', (e) => {
   for (let i = 0; i < block.length; i++) {
     for (let j = 0; j < block[i].length; j++) {
       const inp = _inputAt(tbody, startR + i, startC + j);
-      if (inp) {
+      if (inp && !inp.readOnly && !inp.disabled) {
         inp.value = block[i][j];
         inp.dispatchEvent(new Event('input', { bubbles: true }));
       }
@@ -7871,8 +11705,13 @@ let draggedStackedOverlayEl = null;
 let stackedDragPreviewElement = null;
 
 function computeStackedDropTarget(e) {
-  const cell = e.target.closest('td.platoon-cell');
-  if (!cell || !draggedStackedConflict) return null;
+  if (!draggedStackedConflict) return null;
+  // מעל שכבת התנגשות אחרת (או השכבה הנגררת עצמה) - מחפשים את תא הטבלה שמתחתיה
+  let cell = e.target.closest ? e.target.closest('td.platoon-cell') : null;
+  if (!cell && document.elementsFromPoint) {
+    cell = document.elementsFromPoint(e.clientX, e.clientY).find(el => el.matches && el.matches('td.platoon-cell')) || null;
+  }
+  if (!cell) return null;
   const tbody = cell.closest('tbody');
   if (!tbody || !_platoonTableIds(draggedStackedConflict.type).includes(tbody.id)) return null;
 
@@ -7922,9 +11761,13 @@ document.addEventListener('dragover', function(e) {
     stackedDragPreviewElement.style.cssText = 'position:absolute;border:2px dashed #dc2626;pointer-events:none;z-index:250;background:rgba(220,38,38,0.15);';
     document.body.appendChild(stackedDragPreviewElement);
   }
+  // בעמודה מורחבת (כמה נתיבים) התא כולל את כל הנתיבים - התצוגה המקדימה מסמנת נתיב אחד (הימני)
+  const lanesArr = (target.tbody.closest('table').dataset.lanes || '').split(',').map(Number);
+  const nL = Math.max(1, lanesArr[target.col] || 1);
+  const prevW = startRect.width / nL;
   stackedDragPreviewElement.style.top = (startRect.top + window.scrollY) + 'px';
-  stackedDragPreviewElement.style.left = (startRect.left + window.scrollX) + 'px';
-  stackedDragPreviewElement.style.width = startRect.width + 'px';
+  stackedDragPreviewElement.style.left = (startRect.right - prevW + window.scrollX) + 'px';
+  stackedDragPreviewElement.style.width = prevW + 'px';
   stackedDragPreviewElement.style.height = (endRect.bottom - startRect.top) + 'px';
 });
 
@@ -7959,6 +11802,9 @@ document.addEventListener('drop', async function(e) {
   const dataPrefix = _platoonDataKeyPrefix(info.type);
   const dataKey = `${dataPrefix}_${tableId}_week${reqWeek}_year${reqYear}`;
   const tableData = (await DataService.getItem(dataKey)) || {};
+  const stackedKeyEarly = `${_platoonStackedKeyPrefix(info.type)}_${info.sourceTableId}_week${reqWeek}_year${reqYear}`;
+  const stackedEarly = (await DataService.getItem(stackedKeyEarly)) || [];
+  if (_readFailedStrict(dataKey) || _readFailedStrict(stackedKeyEarly) || _platoonLoadOk[dataKey] === false) { _warnReadFailed(); return; }   // קריאה שנכשלה: לא כותבים גריד/רשימה חלקיים
 
   if (_platoonRangeOccupied(tableData, col, startRow, endRow)) {
     if (overlayEl) overlayEl.style.opacity = '0.82';
@@ -7973,9 +11819,7 @@ document.addEventListener('drop', async function(e) {
   }
   await DataService.setItem(dataKey, tableData);
 
-  const stackedKey = `${_platoonStackedKeyPrefix(info.type)}_${info.sourceTableId}_week${reqWeek}_year${reqYear}`;
-  const stackedArr = (await DataService.getItem(stackedKey)) || [];
-  await DataService.setItem(stackedKey, stackedArr.filter(s => s.reqId !== info.reqId));
+  await DataService.setItem(stackedKeyEarly, stackedEarly.filter(s => s && s.reqId !== info.reqId));
 
   const loadRequests = info.type === 'hadrag' ? loadHadragRequests : loadShekemRequests;
   const saveRequests = info.type === 'hadrag' ? saveHadragRequests : saveShekemRequests;
@@ -8319,13 +12163,17 @@ document.addEventListener('DOMContentLoaded', () => {
         const inputDesc = _coDesc(tableId);
         const rowEl = e.target.closest('tr');
         const globalIndex = inputDesc && rowEl
-          ? _coKeyFor(inputDesc, e.target, rowEl.sectionRowIndex)
+          ? _coKeyFor(inputDesc, e.target, _trStorageRow(rowEl, rowEl.sectionRowIndex))
           : Array.from(table.querySelectorAll('.cell-input')).indexOf(e.target);
         if (globalIndex === undefined || globalIndex === null || globalIndex < 0 || Number.isNaN(globalIndex)) return;
 
         const managerPublishedKey = getStorageKey(tableId, currentWeek, currentYear) + '_published';
         let managerPublishedData = {};
-        if (typeof fetchTableData === 'function') {
+        if (_bulkClearing && _bulkPubCache) {
+          // עריכה מרוכזת: שליפה אחת לטבלה (ולא לכל משבצת שמתנקה)
+          if (!_bulkPubCache[tableId]) _bulkPubCache[tableId] = fetchTableData(managerPublishedKey);
+          managerPublishedData = await _bulkPubCache[tableId] || {};
+        } else if (typeof fetchTableData === 'function') {
           managerPublishedData = await fetchTableData(managerPublishedKey) || {};
         } else {
           managerPublishedData = JSON.parse(localStorage.getItem(managerPublishedKey) || '{}');

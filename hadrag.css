@@ -499,3 +499,17 @@
 .req-context-menu button:hover { background: #f1f5f9; }
 .req-context-menu #req-ctx-btn-delete { color: #dc2626; }
 .req-context-menu #req-ctx-btn-delete:hover { background: #fef2f2; }
+/* conflict lanes + thick day separators: defined once in style.css (loaded before this file) */
+
+/* שיבוץ מאושר של היחידה עצמה בגריד הבקשות - אפשר להעביר (⠿) או לבטל (✕) */
+.req-cell.approved-block.own-approved { pointer-events: auto; position: relative; }
+.own-drag-handle, .own-delete-icon { position: absolute; left: 1px; z-index: 5; line-height: 1; user-select: none; background: rgba(255, 255, 255, 0.85); border-radius: 3px; padding: 0 1px; }
+.own-drag-handle { top: 0; font-size: 11px; color: #475569; cursor: grab; }
+.own-drag-handle:active { cursor: grabbing; }
+.own-delete-icon { bottom: 0; font-size: 9px; color: #dc2626; font-weight: 800; cursor: pointer; }
+.own-delete-icon:hover { color: #991b1b; }
+body.readonly-mode .own-drag-handle, body.readonly-mode .own-delete-icon { display: none; }
+table[data-wide] td.req-cell.own-approved .own-drag-handle,
+table[data-wide] td.req-cell.own-approved .own-delete-icon { left: calc(100% - 100% / var(--lanes, 1) + 1px); }
+@media print { .own-drag-handle, .own-delete-icon { display: none !important; } }
+

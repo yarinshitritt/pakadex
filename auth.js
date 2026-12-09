@@ -196,7 +196,14 @@ const AUTH = {
    * הוספה או עדכון של משתמש.
    * @returns {{ok:boolean, error?:string}}
    */
+  /** הקריאה האחרונה של רשימת המשתמשים מהשרת נכשלה: שינוי עכשיו היה דורס את הרשימה בשרת ברשימה חלקית/ריקה */
+  usersReadFailed() {
+    return typeof DataService !== 'undefined' && !!DataService.readFailed && DataService.readFailed(this.USERS_KEY);
+  },
+  USERS_READ_FAILED_MSG: 'לא ניתן היה לקרוא את רשימת המשתמשים מהשרת, ולכן השינוי בוטל כדי לא לדרוס את הרשימה. בדוק את החיבור, רענן את הדף ונסה שוב.',
+
   saveUser(user) {
+    if (this.usersReadFailed()) return { ok: false, error: this.USERS_READ_FAILED_MSG };
     const pn = this.normalizePn(user.pn);
     if (!pn) return { ok: false, error: 'מספר אישי חייב להכיל ספרות.' };
     if (!this.ROLES[user.role]) return { ok: false, error: 'הרשאה לא חוקית.' };
@@ -212,6 +219,19 @@ const AUTH = {
       return { ok: false, error: 'למשתמש פלוגתי יש לבחור לפחות יחידה אחת.' };
     }
 
+    // הרשאה לפי עמודה (למ"פים): ליחידה שיש לה רשימה - עריכה רק של העמודות (פלוגות) שברשימה, בלי "שמור ומוכן
+    // לייבוא". יחידה בלי רשימה = "הכל" (הרשאה כללית).
+    const columns = {};
+    if (user.role === 'unit') {
+      for (const u of validUnits) {
+        const list = user.columns ? user.columns[u] : null;
+        if (list === null || list === undefined) continue;
+        const clean = Array.from(new Set((Array.isArray(list) ? list : []).filter(k => this.isColumnKey(k))));
+        if (!clean.length) return { ok: false, error: `יש לבחור לפחות עמודה אחת ביחידה ${this.UNITS[u]}, או לסמן "הכל".` };
+        columns[u] = clean;
+      }
+    }
+
     const record = {
       pn,
       name: (user.name || '').trim(),
@@ -219,6 +239,7 @@ const AUTH = {
       role: user.role,
       unit: user.role === 'unit' ? validUnits : []
     };
+    if (Object.keys(columns).length) record.columns = columns;
 
     const list = this.loadUsers();
     const idx = list.findIndex(u => this.normalizePn(u.pn) === pn);
@@ -232,6 +253,7 @@ const AUTH = {
    * הנותר במערכת (כדי לא לנעול אותה).
    */
   removeUser(pn) {
+    if (this.usersReadFailed()) return { ok: false, error: this.USERS_READ_FAILED_MSG };
     const clean = this.normalizePn(pn);
     if (clean === this.PERMANENT_ADMIN.pn) {
       return { ok: false, error: 'לא ניתן להסיר את מנהל-העל הקבוע של המערכת.' };
@@ -430,10 +452,55 @@ const AUTH = {
     if (!u) return '';
     if (u.role === 'unit') {
       const units = Array.isArray(u.unit) ? u.unit : (u.unit ? [u.unit] : []);
-      const names = units.map(x => this.UNITS[x]).filter(Boolean).join(', ');
+      const names = units.filter(x => this.UNITS[x])
+        .map(x => this.UNITS[x] + (u.columns && Array.isArray(u.columns[x]) ? ' (לפי עמודה)' : '')).join(', ');
       return `${this.ROLES.unit} – ${names}`;
     }
     return this.ROLES[u.role] || '';
+  },
+
+  /* =========================================================
+     הרשאה לפי עמודה (פלוגה) בעמוד יחידה
+  ========================================================= */
+
+  /** מזהה עמודה תקין: b<אינדקס> לפלוגה מקורית, x<מזהה> לפלוגה שהמנהל הוסיף */
+  isColumnKey(k) { return typeof k === 'string' && /^(b\d{1,3}|x[A-Za-z0-9_-]{1,40})$/.test(k); },
+
+  /**
+   * העמודות שמשתמש פלוגתי מורשה לערוך בעמוד היחידה, או null כשאין הגבלה (הרשאה כללית / לא פלוגתי).
+   * @returns {Set<string>|null}
+   */
+  columnRestriction(page, session) {
+    const s = session || this.getSession();
+    if (!s || s.role !== 'unit') return null;
+    const unitKey = this.PAGE_UNIT[(page || this.currentPage()).toLowerCase()];
+    const units = Array.isArray(s.unit) ? s.unit : (s.unit ? [s.unit] : []);
+    if (!unitKey || !units.includes(unitKey)) return null;
+    const list = s.columns && s.columns[unitKey];
+    if (!Array.isArray(list)) return null;
+    return new Set(list.filter(k => this.isColumnKey(k)));
+  },
+
+  /** "שמור ומוכן לייבוא" ופעולות על כל הטבלה - רק להרשאה כללית */
+  canDistribute(page) { return this.canEditPage(page) && !this.columnRestriction(page); },
+
+  /**
+   * מעדכנת את הסשן לפי רשימת המשתמשים העדכנית (מנהל ששינה הרשאה - למשל הוסיף/הסיר עמודות - בלי שהמשתמש
+   * צריך להתנתק). לא פועלת כשהרשימה לא נקראה מהשרת או כשהמשתמש לא נמצא בה.
+   * @returns {Promise<boolean>} true אם ההרשאה השתנתה
+   */
+  async syncSessionWithUsers() {
+    const s = this.getSession();
+    if (!s) return false;
+    const users = await this.refreshUsers();
+    if (typeof DataService !== 'undefined' && DataService.readFailed && DataService.readFailed(this.USERS_KEY)) return false;
+    const rec = users.find(u => this.normalizePn(u.pn) === this.normalizePn(s.pn));
+    if (!rec) return false;
+    const sig = (u) => JSON.stringify([u.role, [].concat(u.unit || []).filter(Boolean).sort(),
+      u.columns ? Object.keys(u.columns).sort().map(k => [k, [].concat(u.columns[k]).sort()]) : []]);
+    if (sig(rec) === sig(s)) return false;
+    this.setSession(rec);
+    return true;
   },
 
   /**

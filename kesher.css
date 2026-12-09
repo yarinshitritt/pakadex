@@ -195,9 +195,9 @@
 .keshertable td:nth-child(n+2),
 .optictable td:nth-child(n+2),
 .keshertable th:nth-child(n+2) {
-  width: 62px !important;
-  min-width: 62px !important;
-  max-width: 62px !important;
+  width: 84px !important;
+  min-width: 84px !important;
+  max-width: 84px !important;
   padding: 2px 1px !important;
   word-wrap: break-word; /* שבירת מילים ארוכות כמו "וויסות גדודי" */
   white-space: normal !important; 
@@ -209,9 +209,9 @@
 .optictable:not(#optictable) td:nth-child(n+2),
 .keshertable:not(#keshertable) th:nth-child(n+2),
 .optictable:not(#optictable) th:nth-child(n+2) {
-  width: 75px !important;
-  min-width: 75px !important;
-  max-width: 75px !important;
+  width: 100px !important;
+  min-width: 100px !important;
+  max-width: 100px !important;
 }
 
 /* ================== צבעי קבוצות ויחידות בטבלאות המנהל (קשר + אופטיקה) ==================
@@ -220,22 +220,22 @@
    (ראו "פלוגות דינמיות" ב-script.js). חל על #keshertable/#optictable בלבד. */
 
 /* כותרות הגדודים (שורה עליונה) */
-#keshertable thead tr:first-child th.co-bh.co-bn-esuk, #optictable thead tr:first-child th.co-bh.co-bn-esuk { background-color: #fbc02d !important; color: #000000 !important; font-weight: bold; }
-#keshertable thead tr:first-child th.co-bh.co-bn-hirg, #optictable thead tr:first-child th.co-bh.co-bn-hirg { background-color: #388e3c !important; color: #000000 !important; font-weight: bold; }
-#keshertable thead tr:first-child th.co-bh.co-bn-pikud, #optictable thead tr:first-child th.co-bh.co-bn-pikud { background-color: #1976d2 !important; color: #000000 !important; font-weight: bold; }
-#keshertable thead tr:first-child th.co-bh.co-bn-tazam, #optictable thead tr:first-child th.co-bh.co-bn-tazam { background-color: #8e24aa !important; color: #000000 !important; font-weight: bold; }
-#keshertable thead tr:first-child th.co-bh.co-bn-bahalag, #optictable thead tr:first-child th.co-bh.co-bn-bahalag { background-color: #f57c00 !important; color: #000000 !important; font-weight: bold; }
+#keshertable thead tr:first-child th.co-bh.co-bn-esuk, #optictable thead tr:first-child th.co-bh.co-bn-esuk { background-color: #ffe082 !important; color: #000000 !important; font-weight: bold; }
+#keshertable thead tr:first-child th.co-bh.co-bn-hirg, #optictable thead tr:first-child th.co-bh.co-bn-hirg { background-color: #a5d6a7 !important; color: #000000 !important; font-weight: bold; }
+#keshertable thead tr:first-child th.co-bh.co-bn-pikud, #optictable thead tr:first-child th.co-bh.co-bn-pikud { background-color: #90caf9 !important; color: #000000 !important; font-weight: bold; }
+#keshertable thead tr:first-child th.co-bh.co-bn-tazam, #optictable thead tr:first-child th.co-bh.co-bn-tazam { background-color: #ce93d8 !important; color: #000000 !important; font-weight: bold; }
+#keshertable thead tr:first-child th.co-bh.co-bn-bahalag, #optictable thead tr:first-child th.co-bh.co-bn-bahalag { background-color: #ffcc80 !important; color: #000000 !important; font-weight: bold; }
 
 /* כותרות הפלוגות (שורה תחתונה) */
-#keshertable thead tr:last-child th.co-c.co-bn-esuk, #optictable thead tr:last-child th.co-c.co-bn-esuk { background-color: #fbc02d !important; color: #000000 !important; font-weight: bold; }
-#keshertable thead tr:last-child th.co-c.co-bn-hirg, #optictable thead tr:last-child th.co-c.co-bn-hirg { background-color: #388e3c !important; color: #000000 !important; font-weight: bold; }
-#keshertable thead tr:last-child th.co-c.co-bn-pikud, #optictable thead tr:last-child th.co-c.co-bn-pikud { background-color: #1976d2 !important; color: #000000 !important; font-weight: bold; }
-#keshertable thead tr:last-child th.co-c.co-bn-tazam, #optictable thead tr:last-child th.co-c.co-bn-tazam { background-color: #8e24aa !important; color: #000000 !important; font-weight: bold; }
-#keshertable thead tr:last-child th.co-c.co-bn-bahalag, #optictable thead tr:last-child th.co-c.co-bn-bahalag { background-color: #f57c00 !important; color: #000000 !important; font-weight: bold; }
+#keshertable thead tr:last-child th.co-c.co-bn-esuk, #optictable thead tr:last-child th.co-c.co-bn-esuk { background-color: #ffe082 !important; color: #000000 !important; font-weight: bold; }
+#keshertable thead tr:last-child th.co-c.co-bn-hirg, #optictable thead tr:last-child th.co-c.co-bn-hirg { background-color: #a5d6a7 !important; color: #000000 !important; font-weight: bold; }
+#keshertable thead tr:last-child th.co-c.co-bn-pikud, #optictable thead tr:last-child th.co-c.co-bn-pikud { background-color: #90caf9 !important; color: #000000 !important; font-weight: bold; }
+#keshertable thead tr:last-child th.co-c.co-bn-tazam, #optictable thead tr:last-child th.co-c.co-bn-tazam { background-color: #ce93d8 !important; color: #000000 !important; font-weight: bold; }
+#keshertable thead tr:last-child th.co-c.co-bn-bahalag, #optictable thead tr:last-child th.co-c.co-bn-bahalag { background-color: #ffcc80 !important; color: #000000 !important; font-weight: bold; }
 
 /* כותרות סה"כ פנימיות בטבלת קשר (דרישה, וויסות גדודי, עודף) */
 #keshertable thead tr:last-child th.co-sum {
-  background-color: #008f9c !important;
+  background-color: #c5cad3 !important;
   color: #000000 !important;
   font-weight: bold;
 }
@@ -243,18 +243,18 @@
 /* כותרות סה"כ כללי בסוף הטבלה */
 #keshertable thead tr:last-child th.co-tot,
 #optictable thead tr:last-child th.co-tot {
-  background-color: #00555e !important;
+  background-color: #c5cad3 !important;
   color: #000000 !important;
   font-weight: bold;
 }
 
 /* ================== צבעי תאי הגוף (פסטל בהיר) - לפי גדוד ================== */
-#keshertable tbody tr td.co-cell.co-bn-esuk, #optictable tbody tr td.co-cell.co-bn-esuk { background-color: #fffde7 !important; }
-#keshertable tbody tr td.co-cell.co-bn-hirg, #optictable tbody tr td.co-cell.co-bn-hirg { background-color: #e8f5e9 !important; }
-#keshertable tbody tr td.co-cell.co-bn-pikud, #optictable tbody tr td.co-cell.co-bn-pikud { background-color: #e3f2fd !important; }
-#keshertable tbody tr td.co-cell.co-bn-tazam, #optictable tbody tr td.co-cell.co-bn-tazam { background-color: #f3e5f5 !important; }
-#keshertable tbody tr td.co-cell.co-bn-bahalag, #optictable tbody tr td.co-cell.co-bn-bahalag { background-color: #fff3e0 !important; }
-#optictable tbody tr td.co-cell.co-tot { background-color: #e0f7fa !important; }
+#keshertable tbody tr td.co-cell.co-bn-esuk, #optictable tbody tr td.co-cell.co-bn-esuk { background-color: #ffffff !important; }
+#keshertable tbody tr td.co-cell.co-bn-hirg, #optictable tbody tr td.co-cell.co-bn-hirg { background-color: #ffffff !important; }
+#keshertable tbody tr td.co-cell.co-bn-pikud, #optictable tbody tr td.co-cell.co-bn-pikud { background-color: #ffffff !important; }
+#keshertable tbody tr td.co-cell.co-bn-tazam, #optictable tbody tr td.co-cell.co-bn-tazam { background-color: #ffffff !important; }
+#keshertable tbody tr td.co-cell.co-bn-bahalag, #optictable tbody tr td.co-cell.co-bn-bahalag { background-color: #ffffff !important; }
+#optictable tbody tr td.co-cell.co-tot { background-color: #e5e7eb !important; }
 
 /* 1. בא"ח איסו"ק (צהוב) */
 #esukkeshertable thead tr th,
@@ -522,3 +522,39 @@ td.test:hover .row-delete-icon,
   transform: translateY(-2px);
   box-shadow: 0 6px 12px rgba(2, 132, 199, 0.4);
 }
+
+/* כותרות השורות "נושא שבוע" ו"הערות משיכה\זיכוי" - במרכז התא (אופקית ואנכית) */
+#keshertable tbody tr:first-child td:first-child,
+#keshertable tbody tr.topic-row td:first-child,
+#keshertable tbody tr.special-note-row td:first-child,
+#optictable tbody tr:first-child td:first-child,
+#optictable tbody tr.topic-row td:first-child,
+.keshertable tbody tr.topic-row td:first-child,
+.keshertable tbody tr.special-note-row td:first-child,
+.optictable tbody tr.topic-row td:first-child {
+  vertical-align: middle !important;
+  text-align: center !important;
+}
+
+/* ================== צבעי טבלאות קשר/אופטיקה: תאים בלבן, עמודות סה"כ באפור, כותרות בפסטל ==================
+   (טבלאות המנהל מעודכנות ישירות למעלה; כאן טבלאות הדרישות/הקצאות של הגדודים, שצבעיהן משותפים בכלל אחד למודיעין/חדר"ג/שק"ם) */
+#esukkeshertable thead tr th, #esukoptictable thead tr th, #haktzaot-esuk-kesher-table thead tr th, #haktzaot-esuk-optic-table thead tr th { background-color: #ffe082 !important; }
+#esukkeshertable tbody tr td:nth-child(n+2), #esukoptictable tbody tr td:nth-child(n+2), #haktzaot-esuk-kesher-table tbody tr td:nth-child(n+2), #haktzaot-esuk-optic-table tbody tr td:nth-child(n+2) { background-color: #ffffff !important; }
+#kkeshertable thead tr th, #koptictable thead tr th, #haktzaot-hirg-kesher-table thead tr th, #haktzaot-hirg-optic-table thead tr th { background-color: #a5d6a7 !important; }
+#kkeshertable tbody tr td:nth-child(n+2), #koptictable tbody tr td:nth-child(n+2), #haktzaot-hirg-kesher-table tbody tr td:nth-child(n+2), #haktzaot-hirg-optic-table tbody tr td:nth-child(n+2) { background-color: #ffffff !important; }
+#pkeshertable thead tr th, #poptictable thead tr th, #haktzaot-pikud-kesher-table thead tr th, #haktzaot-pikud-optic-table thead tr th { background-color: #90caf9 !important; }
+#pkeshertable tbody tr td:nth-child(n+2), #poptictable tbody tr td:nth-child(n+2), #haktzaot-pikud-kesher-table tbody tr td:nth-child(n+2), #haktzaot-pikud-optic-table tbody tr td:nth-child(n+2) { background-color: #ffffff !important; }
+#tkeshertable thead tr th, #toptictable thead tr th, #haktzaot-tazam-kesher-table thead tr th, #haktzaot-tazam-optic-table thead tr th { background-color: #ce93d8 !important; }
+#tkeshertable tbody tr td:nth-child(n+2), #toptictable tbody tr td:nth-child(n+2), #haktzaot-tazam-kesher-table tbody tr td:nth-child(n+2), #haktzaot-tazam-optic-table tbody tr td:nth-child(n+2) { background-color: #ffffff !important; }
+#bkeshertable thead tr th, #boptictable thead tr th, #haktzaot-bahalag-kesher-table thead tr th, #haktzaot-bahalag-optic-table thead tr th { background-color: #ffcc80 !important; }
+#bkeshertable tbody tr td:nth-child(n+2), #boptictable tbody tr td:nth-child(n+2), #haktzaot-bahalag-kesher-table tbody tr td:nth-child(n+2), #haktzaot-bahalag-optic-table tbody tr td:nth-child(n+2) { background-color: #ffffff !important; }
+/* עמודת סה"כ בטבלאות הדרישה של הגדודים */
+.keshertable:not(#keshertable) tbody tr td.row-total-cell, .optictable:not(#optictable) tbody tr td.row-total-cell { background-color: #e5e7eb !important; }
+/* עמודות סה"כ (דרישה/וויסות גדודי/עודף/סה"כ כללי) בטבלאות המנהל - אפור, אחרי כללי הלבן */
+#keshertable tbody tr td.co-cell.co-sum, #keshertable tbody tr td.co-cell.co-tot, #optictable tbody tr td.co-cell.co-tot { background-color: #e5e7eb !important; filter: none !important; }
+
+/* כותרות הקבוצה "סה"כ" / "סה"כ כללי" בשורה העליונה (צבע inline ב-HTML) - פסטל, בלי שינוי הצבע הבסיסי */
+#keshertable thead tr:first-child th[style*="#006d75"], #optictable thead tr:first-child th[style*="#006d75"] { background-color: #c5cad3 !important; color: #000000 !important; }
+#keshertable thead tr:first-child th[style*="#004d56"], #optictable thead tr:first-child th[style*="#004d56"] { background-color: #c5cad3 !important; color: #000000 !important; }
+/* כותרת עמודת הסה"כ בטבלאות הדרישה של הגדודים - אפור כהה מהתאים */
+.keshertable:not(#keshertable) thead tr th.unit-total-th, .optictable:not(#optictable) thead tr th.unit-total-th { background-color: #c5cad3 !important; color: #000000 !important; }

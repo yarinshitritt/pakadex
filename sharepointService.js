@@ -3,8 +3,6 @@
    ========================================================= */
 
 const DataService = {
-  // מטמון מקומי בזיכרון לגישה מהירה
-  _cache: {},
   // חסימה זמנית (לא לצמיתות!) של ניסיונות SharePoint אחרי 401 - שומרת חותמת זמן שעד אליה
   // נופלים בשקט ל-localStorage, ולא דגל בוליאני קבוע. 401 יכול לקרות מסיבה חולפת (חידוש
   // טוקן, הפרעת רשת רגעית) - דגל קבוע היה משתיק את הסנכרון (גם קריאה וגם כתיבה!) לגמרי
@@ -20,6 +18,103 @@ const DataService = {
 
   // --- מנגנון סנכרון היברידי (אפיון חלק 2) ---
   _syncQueue: {},                       // מפתח -> נתונים שממתינים לסנכרון לשרת
+  // מפתח -> נתונים שנשמרו עכשיו מקומית והשמירה לשרת עדיין "באוויר". קריאה של אותו מפתח באותו רגע חייבת
+  // להחזיר את הערך החדש (ולא את הערך הישן מהשרת, שעוד לא התעדכן) - אחרת רענון מיד אחרי שינוי דורס את
+  // השינוי בגרסה ישנה (זה מה שגרם ל"החצים לא עובדים / לוקח זמן להתעדכן" מול SharePoint איטי).
+  _inflight: {},
+  // כתיבות לאותו מפתח לא רצות במקביל: בזמן שכתיבה אחת באוויר, כתיבות נוספות מתמזגות לאחת אחרונה בלבד ("העדכנית
+  // מנצחת") ונשלחות אחריה. בלי זה POST ישן יכול היה להסתיים אחרי POST חדש ולהשאיר בשרת גרסה ישנה (כל הקשה
+  // בטבלה שולחת את כל הטבלה), וכל הקשה הייתה שולחת בקשה נפרדת.
+  _writeState: {},
+  // מונה כתיבות לכל מפתח (עולה סינכרונית בכל setItem): קריאה שהתחילה לפני כתיבה ונגמרת אחריה (גם אם הכתיבה כבר
+  // הסתיימה והמפתח כבר לא ב-_inflight) מזהה שהתשובה שהגיעה מהשרת ישנה - ראו _loadFromSharePoint.
+  _writeGen: {},
+  // מפתחות שהקריאה האחרונה שלהם מהשרת נכשלה (תקלה/זמן קצוב/שגיאת שרת - לא "אין קובץ"): מה שהוחזר הוא עותק מקומי
+  // ולא בהכרח עדכני. פעולות שמשכתבות נתונים (הוספה/מחיקת אמצעי) לא ממשיכות על סמך קריאה כזו.
+  _readFailed: new Set(),
+  _cycleFails: 0,   // כמה קריאות נכשלו במחזור הרענון הנוכחי (ההאטה לפי כשלים של עכשיו, לא לפי מפתח ישן שלא נקרא שוב)
+  _markReadFailed(key) { this._readFailed.add(key); this._cycleFails++; },
+  _readInflight: {},   // מפתח -> {gen, promise}: קריאה של אותו מפתח שכבר באוויר (קוראים נוספים מצטרפים אליה במקום להוריד שוב)
+  readFailed(key) { return this._readFailed.has(key); },
+  _syncCycleRunning: false,
+  REQUEST_TIMEOUT_MS: 30000,
+  // הגבלת בקשות מקבילות לשרת: בלי זה פעולה רחבה (הזזת שורה לכל השבועות = מאות בקשות בבת-אחת) יוצרת תור בדפדפן,
+  // וזמן ההמתנה בתור נספר כחלק מהזמן הקצוב - בקשות בסוף התור היו מבוטלות עוד לפני שנשלחו.
+  MAX_CONCURRENT_REQUESTS: 12,
+  // בקשות רקע גדולות (עדכון שורות לשבועות הבאים) הן בעדיפות נמוכה: הן לא תופסות את כל המקומות (נשארים NET_RESERVED_SLOTS
+  // פנויים) ולא עוקפות בקשות של המסך - אחרת רענון המסך של המשתמש היה ממתין בתור מאחורי מאות בקשות רקע.
+  NET_RESERVED_SLOTS: 4,
+  _lowPriorityKeys: new Set(),     // מפתחות שהקריאה/כתיבה שלהם בעדיפות נמוכה (ראו _remapRowStructureForwardImpl)
+  _netActive: 0,
+  _netQueue: [],
+  _netQueueLow: [],
+  _netPump() {
+    while (this._netQueue.length && this._netActive < this.MAX_CONCURRENT_REQUESTS) { this._netActive++; this._netQueue.shift()(); }
+    while (this._netQueueLow.length && this._netActive < this.MAX_CONCURRENT_REQUESTS - this.NET_RESERVED_SLOTS) { this._netActive++; this._netQueueLow.shift()(); }
+  },
+  async _netAcquire(low) {
+    await new Promise(resolve => { (low ? this._netQueueLow : this._netQueue).push(resolve); this._netPump(); });
+  },
+  _netRelease() {
+    this._netActive--;
+    this._netPump();
+  },
+
+  /** fetch עם זמן קצוב: בקשה תקועה (רשת סודית/שרת לא מגיב) נכשלת אחרי REQUEST_TIMEOUT_MS ולא תוקעת לצמיתות. */
+  async _fetch(url, opts, timeoutMs, low) {
+    await this._netAcquire(low);
+    try {
+      if (typeof AbortController === 'undefined') return await fetch(url, opts);
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), timeoutMs || this.REQUEST_TIMEOUT_MS);
+      try {
+        return await fetch(url, Object.assign({}, opts, { signal: ctrl.signal }));
+      } finally {
+        clearTimeout(t);
+      }
+    } finally {
+      this._netRelease();
+    }
+  },
+
+  /** קריאת גוף תשובה עם זמן קצוב: ה-timeout של _fetch מסתיים כשהכותרות הגיעו, וגוף שנתקע באמצע היה תוקע את מחזור הסנכרון לנצח */
+  _readJson(response) {
+    return new Promise((resolve, reject) => {
+      const t = setTimeout(() => {
+        try { if (response.body && response.body.cancel) response.body.cancel().catch(() => {}); } catch (e) { /* ignore */ }
+        reject(new Error('response body timeout'));
+      }, this.REQUEST_TIMEOUT_MS);
+      response.json().then(v => { clearTimeout(t); resolve(v); }, e => { clearTimeout(t); reject(e); });
+    });
+  },
+
+  async _serializedRemoteSave(key, data) {
+    const st = this._writeState[key] || (this._writeState[key] = { running: false, pending: null });
+    if (st.running) {
+      return await new Promise(resolve => {
+        if (st.pending) { st.pending.data = data; st.pending.resolvers.push(resolve); }
+        else st.pending = { data, resolvers: [resolve] };
+      });
+    }
+    st.running = true;
+    let result = false;
+    try {
+      result = await this._remoteSave(key, data);
+      while (st.pending) {
+        const nxt = st.pending;
+        st.pending = null;
+        let r2 = false;
+        try { r2 = await this._remoteSave(key, nxt.data); } catch (e) { r2 = false; }
+        nxt.resolvers.forEach(res => res(r2));
+      }
+    } finally {
+      st.running = false;
+      // כשל חריג באמצע: משחררים כל מי שהמתין
+      if (st.pending) { const nxt = st.pending; st.pending = null; nxt.resolvers.forEach(res => res(false)); }
+    }
+    return result;
+  },
+  _clone(v) { try { return v === undefined ? v : JSON.parse(JSON.stringify(v)); } catch (e) { return v; } },
   _syncQueueKey: 'pakadex_sync_queue',  // התור נשמר גם ב-localStorage לשרידות רענון
   _lastSyncTs: null,
   _syncing: false,
@@ -68,7 +163,6 @@ const DataService = {
    */
   async setItem(key, data) {
     // מעדכנים קודם כל במטמון וב-localStorage לגיבוי (סינכרוני, לפני כל await)
-    this._cache[key] = data;
     try {
       localStorage.setItem(key, JSON.stringify(data));
     } catch (e) {
@@ -83,27 +177,46 @@ const DataService = {
 
     if (!this._isRemote()) return true;
 
+    this._writeGen[key] = (this._writeGen[key] || 0) + 1;
+    this._inflight[key] = data;
+    // המפתח נרשם בתור (גם ב-localStorage) לפני השליחה ויוצא ממנו רק אחרי הצלחה: משתמש שסוגר את הדף/עובר עמוד בזמן שהשמירה
+    // עוד באוויר לא מאבד את העריכה - בטעינה הבאה היא נשלחת מהתור (flushQueue מדלגת על מפתח שבאוויר, ולכן אין שליחה כפולה)
+    this._enqueue(key, data);
     let ok = false;
-    if (navigator.onLine) {
-      ok = await this._remoteSave(key, data);
-    }
-    if (ok) {
-      this._lastSyncTs = Date.now();
-      this._dequeue(key);
-    } else {
-      this._enqueue(key, data);
+    try {
+      if (navigator.onLine) {
+        ok = await this._serializedRemoteSave(key, data);
+      }
+      if (ok) {
+        this._lastSyncTs = Date.now();
+        // אם בינתיים נכתב ערך חדש יותר לאותו מפתח - התור/ה-inflight שלו שייכים לכתיבה החדשה, לא נוגעים
+        if (this._inflight[key] === data) this._dequeue(key);
+      } else if (this._inflight[key] === data) {
+        this._enqueue(key, data);
+      }
+    } finally {
+      if (this._inflight[key] === data) delete this._inflight[key];
     }
     this._notifyStatus();
     return ok;
   },
 
   /* ---------- תור סנכרון (Offline Queue) ---------- */
+  // בתור נשמרת רק רשימת המפתחות (הנתונים עצמם כבר שמורים ב-localStorage תחת המפתח שלהם, ע"י setItem) - אחרת כל
+  // טבלה שנכשלה נשמרה פעמיים ומכסת ה-localStorage הייתה נחצית והתור אובד בשקט אחרי רענון.
   _loadQueue() {
-    try { return JSON.parse(localStorage.getItem(this._syncQueueKey) || '{}'); }
-    catch (e) { return {}; }
+    try {
+      const raw = JSON.parse(localStorage.getItem(this._syncQueueKey) || '[]');
+      if (Array.isArray(raw)) {
+        const out = {};
+        raw.forEach(k => { const v = localStorage.getItem(k); if (v !== null) { try { out[k] = JSON.parse(v); } catch (e) { /* פגום - מדלגים */ } } });
+        return out;
+      }
+      return raw && typeof raw === 'object' ? raw : {};   // פורמט ישן: אובייקט מפתח->נתונים
+    } catch (e) { return {}; }
   },
   _persistQueue() {
-    try { localStorage.setItem(this._syncQueueKey, JSON.stringify(this._syncQueue)); } catch (e) {}
+    try { localStorage.setItem(this._syncQueueKey, JSON.stringify(Object.keys(this._syncQueue))); } catch (e) {}
   },
   _enqueue(key, data) {
     this._syncQueue[key] = data;
@@ -123,10 +236,28 @@ const DataService = {
     this._syncing = true;
     try {
       const keys = Object.keys(this._syncQueue);
+      let failedInARow = 0;
       for (const key of keys) {
-        const ok = await this._remoteSave(key, this._syncQueue[key]);
-        if (ok) { this._dequeue(key); this._lastSyncTs = Date.now(); }
-        else break; // כנראה מנותקים - נעצור וננסה שוב בסבב הבא
+        // המפתח יצא מהתור בזמן שחיכינו (שמירה רגילה הצליחה) - אין מה לשלוח. בלי הבדיקה sent היה undefined והשרת
+        // היה מקבל בקשה בלי גוף ודורס את הקובץ בקובץ ריק.
+        if (!Object.prototype.hasOwnProperty.call(this._syncQueue, key)) continue;
+        // כתיבה חדשה יותר של אותו מפתח באוויר: היא (ולא הערך הישן שבתור) קובעת מה יישלח ומה יישאר בתור. שליחת הישן
+        // דרך המיזוג "האחרון מנצח" הייתה דורסת אותה בגרסה ישנה.
+        if (Object.prototype.hasOwnProperty.call(this._inflight, key)) continue;
+        const sent = this._syncQueue[key];
+        if (sent === undefined) { this._dequeue(key); continue; }
+        const ok = await this._serializedRemoteSave(key, sent);
+        if (ok) {
+          this._lastSyncTs = Date.now();
+          // מסירים מהתור רק אם לא נכנס בינתיים ערך חדש יותר לאותו מפתח (נשלח ישן, ושינוי חדש עוד ממתין)
+          if (this._syncQueue[key] === sent) this._dequeue(key);
+          failedInARow = 0;
+        } else {
+          // מפתח אחד שנכשל (למשל קובץ נעול/גדול מדי/אין הרשאה עליו) לא עוצר את שאר התור: ממשיכים למפתח הבא. עוצרים רק
+          // כשנראה שאין חיבור בכלל (כמה כשלונות ברצף / מנותקים / ההרשאה נדחתה) - וננסה שוב בסבב הבא
+          failedInARow++;
+          if (failedInARow >= 3 || !navigator.onLine || this._isSharePointDisabled()) break;
+        }
       }
     } finally {
       this._syncing = false;
@@ -155,10 +286,45 @@ const DataService = {
    * טעינה מ-SharePoint REST API
    */
   async _loadFromSharePoint(key) {
+    // כמה קוראים של אותו מפתח באותו רגע (רענון, טעינה, בדיקות) מצטרפים לקריאה אחת במקום להוריד את אותו קובץ כמה פעמים.
+    // רק אם בינתיים לא נכתב המפתח הזה (אחרת לכל קורא מגיע הערך המעודכן לפי הכללים שלו)
+    const gen = this._writeGen[key] || 0;
+    const running = this._readInflight[key];
+    if (running && running.gen === gen
+      && !Object.prototype.hasOwnProperty.call(this._inflight, key) && !Object.prototype.hasOwnProperty.call(this._syncQueue, key)) {
+      return this._clone(await running.promise);
+    }
+    const promise = this._loadFromSharePointImpl(key);
+    this._readInflight[key] = { gen, promise };
+    try { return await promise; } finally {
+      if (this._readInflight[key] && this._readInflight[key].promise === promise) delete this._readInflight[key];
+    }
+  },
+
+  async _loadFromSharePointImpl(key) {
     if (this._isSharePointDisabled()) {
+      this._markReadFailed(key);
       const val = localStorage.getItem(key);
       return val ? JSON.parse(val) : null;
     }
+
+    // ערך שנכתב מקומית ועדיין לא הגיע לשרת (בדרך / בתור ניסיון חוזר) הוא העדכני ביותר
+    // עותק (לא ההפניה החיה): קורא שמשנה את התוצאה לא ישנה את מה שעדיין ממתין להישלח לשרת / אובייקט משותף בין מפתחות
+    this._readFailed.delete(key);
+    if (Object.prototype.hasOwnProperty.call(this._inflight, key)) return this._clone(this._inflight[key]);
+    if (Object.prototype.hasOwnProperty.call(this._syncQueue, key)) return this._clone(this._syncQueue[key]);
+
+    // כתיבה מקומית שהתחילה (ואולי אפילו הסתיימה) בזמן שהקריאה הזו באוויר הופכת את תשובת השרת לישנה: הערך המקומי
+    // העדכני קובע, ותשובת השרת לא נכתבת ל-localStorage (שם נמצא העותק היחיד של עריכה שעוד לא הגיעה לשרת).
+    const gen0 = this._writeGen[key] || 0;
+    const isStale = () => (this._writeGen[key] || 0) !== gen0
+      || Object.prototype.hasOwnProperty.call(this._inflight, key)
+      || Object.prototype.hasOwnProperty.call(this._syncQueue, key);
+    const localNow = () => {
+      if (Object.prototype.hasOwnProperty.call(this._inflight, key)) return this._clone(this._inflight[key]);
+      if (Object.prototype.hasOwnProperty.call(this._syncQueue, key)) return this._clone(this._syncQueue[key]);
+      try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : null; } catch (e) { return null; }
+    };
 
     const fileName = `${key}.txt`;
     // רשימת נתיבי-גיבוי לדוגמה (placeholder) הוסרה - הנתיב האמיתי מוגדר עכשיו ב-
@@ -172,15 +338,20 @@ const DataService = {
       try {
         const headers = { 'Accept': 'application/json;odata=verbose' };
 
-        const response = await fetch(url, { 
-          method: 'GET', 
+        // cache:'no-store' - בלי זה הדפדפן/הפרוקסי עלול להגיש עותק ישן של הקובץ שנשמר הרגע (עד שפג תוקפו)
+        const response = await this._fetch(url, {
+          method: 'GET',
           headers,
-          credentials: 'same-origin'
-        });
+          credentials: 'same-origin',
+          cache: 'no-store'
+        }, undefined, this._lowPriorityKeys.has(key));
+        // ייתכן שבינתיים (בזמן הבקשה) נכתב ערך חדש - הוא קובע
+        if (isStale()) return localNow();
+        if (!response.ok && response.status !== 404) this._markReadFailed(key);
 
         if (response.ok) {
-          const data = await response.json();
-          this._cache[key] = data;
+          const data = await this._readJson(response);
+          if (isStale()) return localNow();
           // כותבים גם ל-localStorage (לא רק ל-_cache בזיכרון) - קוד רב באפליקציה קורא נתונים
           // דרך localStorage.getItem ישיר (לביצועים, למשל בזמן הקלדה) ולא דרך DataService/
           // fetchTableData בכל מקום; בלי הכתיבה הזו, שליפה מוצלחת מ-SharePoint הייתה נשארת
@@ -203,6 +374,7 @@ const DataService = {
         }
       } catch (error) {
         // ממשיכים לנתיב הבא
+        this._markReadFailed(key);
       }
     }
 
@@ -211,26 +383,125 @@ const DataService = {
     return val ? JSON.parse(val) : null;
   },
 
+  /* ---------- שמירה שממזגת תאים (טבלאות דרישה של יחידה, ראו script.js _flushUnitKey) ---------- */
+
+  /** האם יש כתיבה של הקובץ כולו שעוד בדרך לשרת או בתור ניסיון חוזר */
+  hasPendingWrite(key) {
+    return Object.prototype.hasOwnProperty.call(this._inflight, key) || Object.prototype.hasOwnProperty.call(this._syncQueue, key);
+  },
+
+  /**
+   * קריאה מהשרת עצמו - בלי העותקים המקומיים/הממתינים.
+   * @returns {Promise<{ok: boolean, data: any}>} ok=false כשהקריאה נכשלה (להבדיל מקובץ שלא קיים - data=null)
+   */
+  async readServer(key) {
+    const local = () => { try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : null; } catch (e) { return null; } };
+    if (!this._isRemote()) return { ok: true, data: local() };
+    if (CONFIG.DATA_SOURCE === 'military_net') {
+      try { return { ok: true, data: await this._loadFromMilitaryNet(key) }; } catch (e) { return { ok: false, data: null }; }
+    }
+    if (!navigator.onLine || this._isSharePointDisabled()) return { ok: false, data: null };
+    const url = `${CONFIG.SHAREPOINT.SITE_URL}/_api/web/GetFileByServerRelativeUrl('${this._encodeSpPath(CONFIG.SHAREPOINT.FOLDER_PATH + '/' + key + '.txt')}')/$value`;
+    try {
+      const response = await this._fetch(url, { method: 'GET', headers: { 'Accept': 'application/json;odata=verbose' }, credentials: 'same-origin', cache: 'no-store' });
+      if (response.status === 404) return { ok: true, data: null };
+      if (!response.ok) {
+        if (response.status === 401) this._disableSharePointTemporarily();
+        return { ok: false, data: null };
+      }
+      return { ok: true, data: await this._readJson(response) };
+    } catch (e) {
+      return { ok: false, data: null };
+    }
+  },
+
+  /**
+   * כתיבה לשרת בלי להכניס את הקובץ השלם לתור ניסיון חוזר: כשלון מוחזר לקורא, שקורא שוב מהשרת וממזג מחדש.
+   * (עותק שלם שנשלח אחר כך מהתור היה דורס את מה שאחרים כתבו בינתיים.)
+   */
+  async writeServer(key, data) {
+    try { localStorage.setItem(key, JSON.stringify(data)); } catch (e) {
+      if (typeof window !== 'undefined' && typeof window._handleStorageWriteFailure === 'function') window._handleStorageWriteFailure(e);
+    }
+    if (!this._isRemote()) return true;
+    this._writeGen[key] = (this._writeGen[key] || 0) + 1;
+    this._inflight[key] = data;
+    let ok = false;
+    try {
+      if (navigator.onLine) ok = await this._serializedRemoteSave(key, data);
+    } finally {
+      if (this._inflight[key] === data) delete this._inflight[key];
+    }
+    if (ok) {
+      this._lastSyncTs = Date.now();
+      // הערך שנכתב עכשיו הוא העדכני: ערך ישן יותר של אותו מפתח שממתין בתור לא יישלח אחריו וידרוס אותו
+      if (Object.prototype.hasOwnProperty.call(this._syncQueue, key)) this._dequeue(key);
+    }
+    this._notifyStatus();
+    return ok;
+  },
+
   /**
    * משיכת FormDigestValue מ-SharePoint לאימות בקשות POST
    */
-  async getFormDigest() {
+  _digestCache: { value: '', expires: 0, pending: null },
+
+  async getFormDigest(forceRefresh) {
     const elem = document.getElementById('__REQUESTDIGEST');
-    if (elem && elem.value) return elem.value;
-    try {
-      const res = await fetch(`${CONFIG.SHAREPOINT.SITE_URL}/_api/contextinfo`, {
-        method: 'POST',
-        headers: { 'Accept': 'application/json;odata=verbose' },
-        credentials: 'same-origin'
-      });
-      if (res.ok) {
-        const data = await res.json();
-        return data.d?.GetContextWebInformation?.FormDigestValue || '';
+    if (!forceRefresh && elem && elem.value) return elem.value;
+    // מטמון (עד ~25 דקות): בלי זה כל שמירה בודדת הוסיפה בקשת contextinfo נוספת - שמירות רבות ברצף (למשל
+    // הזזת שורה לכל השבועות) נמשכו פי שניים. הבקשה המקבילה משותפת (pending) כדי לא לשלוח אותה כמה פעמים.
+    const c = this._digestCache;
+    if (!forceRefresh && c.value && Date.now() < c.expires) return c.value;
+    if (c.pending) return await c.pending;
+    c.pending = (async () => {
+      try {
+        const res = await this._fetch(`${CONFIG.SHAREPOINT.SITE_URL}/_api/contextinfo`, {
+          method: 'POST',
+          headers: { 'Accept': 'application/json;odata=verbose' },
+          credentials: 'same-origin'
+        });
+        if (res.ok) {
+          const data = await this._readJson(res);
+          const info = data.d?.GetContextWebInformation;
+          const value = info?.FormDigestValue || '';
+          const ttl = Math.max(60, (Number(info?.FormDigestTimeoutSeconds) || 1800) - 300);   // מרווח ביטחון של 5 דקות
+          if (value) { c.value = value; c.expires = Date.now() + ttl * 1000; }
+          return value;
+        }
+      } catch (e) {
+        console.warn('[SharePoint] Could not fetch FormDigest:', e);
       }
+      return '';
+    })();
+    try { return await c.pending; } finally { c.pending = null; }
+  },
+
+  /**
+   * רשימת כל המפתחות (שמות הקבצים בלי הסיומת .txt) שקיימים כרגע בתיקיית הנתונים בשרת - בקריאה אחת (עם
+   * דפדוף). מאפשרת לפעולות שסורקות הרבה שבועות (הזזת/מחיקת שורה לכל השבועות הבאים) לדלג על קריאות לקבצים
+   * שלא קיימים בכלל (404 מיותרים). מחזירה null אם אין שרת מרכזי / הקריאה נכשלה - אז הקוד חוזר להתנהגות
+   * הישנה (ניסיון קריאה לכל מפתח).
+   * @returns {Promise<Set<string>|null>}
+   */
+  async listRemoteKeys() {
+    if (CONFIG.DATA_SOURCE !== 'sharepoint' || this._isSharePointDisabled()) return null;
+    try {
+      const folder = CONFIG.SHAREPOINT.FOLDER_PATH;
+      let url = `${CONFIG.SHAREPOINT.SITE_URL}/_api/web/GetFolderByServerRelativeUrl('${this._encodeSpPath(folder)}')/Files?$select=Name&$top=5000`;
+      const out = new Set();
+      for (let page = 0; page < 50 && url; page++) {
+        const res = await this._fetch(url, { method: 'GET', headers: { 'Accept': 'application/json;odata=verbose' }, credentials: 'same-origin', cache: 'no-store' });
+        if (!res.ok) return null;
+        const data = await this._readJson(res);
+        const results = (data.d && data.d.results) || [];
+        results.forEach(f => { if (f && typeof f.Name === 'string') out.add(f.Name.replace(/\.txt$/, '')); });
+        url = (data.d && data.d.__next) || null;
+      }
+      return out;
     } catch (e) {
-      console.warn('[SharePoint] Could not fetch FormDigest:', e);
+      return null;
     }
-    return '';
   },
 
   /**
@@ -285,7 +556,7 @@ const DataService = {
         })
       });
       if (!searchRes.ok) return { ok: false, error: `people-picker-http-${searchRes.status}` };
-      const searchData = await searchRes.json();
+      const searchData = await this._readJson(searchRes);
       const rawResults = searchData.d && searchData.d.ClientPeoplePickerSearchUser;
       const results = rawResults ? JSON.parse(rawResults) : [];
       if (!results.length) return { ok: false, error: 'user-not-found-in-sharepoint' };
@@ -375,7 +646,7 @@ const DataService = {
         credentials: 'same-origin'
       });
       if (!res.ok) { this._groupIdCache[groupName] = null; return null; }
-      const data = await res.json();
+      const data = await this._readJson(res);
       const list = (data.d && data.d.results) || [];
       const target = this._normalizeGroupTitle(groupName);
       const match = list.find(g => this._normalizeGroupTitle(g.Title) === target);
@@ -412,14 +683,24 @@ const DataService = {
           headers['X-RequestDigest'] = digest;
         }
 
-        const response = await fetch(url, {
+        let response = await this._fetch(url, {
           method: 'POST',
           headers: headers,
           credentials: 'same-origin',
           body: JSON.stringify(data)
-        });
+        }, undefined, this._lowPriorityKeys.has(key));
+
+        // ה-digest שבמטמון פג תוקף (403) - מרעננים פעם אחת ומנסים שוב
+        if (response.status === 403) {
+          const fresh = await this.getFormDigest(true);
+          if (fresh) {
+            headers['X-RequestDigest'] = fresh;
+            response = await this._fetch(url, { method: 'POST', headers: headers, credentials: 'same-origin', body: JSON.stringify(data) }, undefined, this._lowPriorityKeys.has(key));
+          }
+        }
 
         if (response.ok) {
+          try { if (response.body && response.body.cancel) response.body.cancel().catch(() => {}); } catch (e) { /* ignore */ }   // התשובה לא נקראת: משחררים את החיבור
           return true;
         }
 
@@ -455,8 +736,7 @@ const DataService = {
       }
       const response = await fetch(url, { method: 'GET', headers });
       if (!response.ok) return null;
-      const data = await response.json();
-      this._cache[key] = data;
+      const data = await this._readJson(response);
       // ראו הערה מקבילה ב-_loadFromSharePoint - חייבים לכתוב גם ל-localStorage, לא רק ל-_cache,
       // כדי שקוד שקורא ישירות מ-localStorage.getItem (בלי דרך DataService) יראה נתונים ששמורים
       // בשרת ברגע שמישהו כן שלף אותם, במקום להישאר תקוע על מטמון מקומי ריק/מיושן.
@@ -500,8 +780,10 @@ const DataService = {
    * ומריצה את ה-callback לרענון הנתונים.
    */
   startAutoSync(callback) {
-    // שחזור תור הסנכרון מרענון קודם
-    this._syncQueue = this._loadQueue();
+    // תור הסנכרון משוחזר כבר בטעינת הקובץ (ראו בסוף הקובץ) - לא כאן, כדי שקריאות/כתיבות שקורות לפני onload יכבדו אותו.
+    // כאן רק משלימים מפתחות שנוספו לתור השמור בינתיים (לא דורסים את מה שכבר בזיכרון).
+    const stored = this._loadQueue();
+    Object.keys(stored).forEach(k => { if (!Object.prototype.hasOwnProperty.call(this._syncQueue, k)) this._syncQueue[k] = stored[k]; });
 
     if (this._isRemote() && typeof window !== 'undefined') {
       // כאשר החיבור חוזר - מנסים מיד לרוקן את התור
@@ -511,10 +793,43 @@ const DataService = {
     this._notifyStatus();
 
     if (!CONFIG.SYNC_INTERVAL_MS || CONFIG.SYNC_INTERVAL_MS <= 0) return;
+    // מחזור הרענון תקוע על קריאה איטית (יותר מ-10 שניות): שמירות ממתינות בתור נשלחות בנפרד ולא מחכות לו
+    // (flushQueue מגנה על עצמה מפני ריצה כפולה)
+    setInterval(() => {
+      if (this._syncCycleRunning && Date.now() - (this._syncCycleStartedAt || 0) > 10000) {
+        this.flushQueue().catch(e => console.warn('[DataService] flush failed:', e));
+      }
+    }, Math.max(CONFIG.SYNC_INTERVAL_MS, 2000));
     setInterval(async () => {
-      await this.flushQueue();               // דחיפת שינויים ממתינים לשרת
-      if (typeof callback === 'function') {
-        await callback();                    // משיכה/רענון נתונים
+      // מחזור שעדיין רץ (שרת איטי) - לא מתחילים מחזור חופף. מחזור שתקוע יותר מדקה (קריאה שלא חזרה) לא חוסם
+      // את הסנכרון לנצח: אחרת התור לא היה מתרוקן עד רענון הדף
+      if (this._syncCycleRunning) {
+        if (Date.now() - (this._syncCycleStartedAt || 0) < 60000) return;
+        console.warn('[DataService] sync cycle stuck for over a minute - starting a new one');
+      }
+      // לשונית מוסתרת (עמוד ברקע) לא צריכה להתרענן בקצב מלא
+      if (typeof document !== 'undefined' && document.hidden) {
+        if (Date.now() - (this._lastHiddenCycleAt || 0) < 30000) return;
+        this._lastHiddenCycleAt = Date.now();
+      }
+      // השרת מחזיר שגיאות: מאטים את הרענון (עד פי 6) במקום לדפוק עליו בקצב מלא. שליחת שמירות ממתינות רצה בנפרד
+      if (this._failedCycles > 1) {
+        this._skipCount = (this._skipCount || 0) + 1;
+        if (this._skipCount % this._failedCycles !== 0) return;
+      }
+      this._syncCycleStartedAt = Date.now();
+      this._syncCycleRunning = true;
+      this._cycleFails = 0;
+      try {
+        await this.flushQueue();               // דחיפת שינויים ממתינים לשרת
+        if (typeof callback === 'function') {
+          await callback();                    // משיכה/רענון נתונים
+        }
+        this._failedCycles = this._cycleFails > 0 ? Math.min((this._failedCycles || 0) + 1, 6) : 0;
+      } catch (e) {
+        console.warn('[DataService] sync cycle failed:', e);
+      } finally {
+        this._syncCycleRunning = false;
       }
     }, CONFIG.SYNC_INTERVAL_MS);
   },
@@ -559,3 +874,7 @@ const DataService = {
     return { total: keys.length, ok, failed };
   }
 };
+
+// שחזור תור הסנכרון מרענון קודם - מיד בטעינה (לא רק ב-startAutoSync שרץ ב-onload): קריאה שמתחילה לפני כן חייבת
+// לדעת אילו מפתחות עדיין ממתינים לשרת, וכתיבה שנכשלת לפני כן לא יכולה לקצר את רשימת המפתחות השמורה.
+try { DataService._syncQueue = DataService._loadQueue(); } catch (e) { DataService._syncQueue = {}; }

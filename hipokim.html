@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <link rel="icon" type="image/x-icon" href="favicon.ico">
-  <link rel="stylesheet" href="style.css?v=130">
-  <link rel="stylesheet" href="hipokim.css?v=130">
+  <link rel="stylesheet" href="style.css?v=191">
+  <link rel="stylesheet" href="hipokim.css?v=191">
   <title>PAKADEX - מענה רפואי</title>
 </head>
 <body>
@@ -87,10 +87,11 @@
 
   </div>
 
-  <script src="config.js?v=130"></script>
-  <script src="sharepointService.js?v=130"></script>
-  <script src="auth.js?v=130"></script>
-  <script src="script.js?v=130"></script>
+  <script src="config.js?v=191"></script>
+  <script src="sharepointService.js?v=191"></script>
+  <script src="auth.js?v=191"></script>
+  <script src="script.js?v=191"></script>
+  <script src="timepicker.js?v=191"></script>
 
   <script>
     const ALL_HIPOK_COLORS = ['bg-esuk', 'bg-hirg', 'bg-pikud', 'bg-tazam', 'bg-maphat'];
@@ -123,7 +124,7 @@
       }
     });
 
-    // שדה "שעה" - שני שדות שעה טבעיים (input type="time", step חצי שעה) בדיוק כמו במודאל
+    // שדה "שעה" - שני שדות שעה (בורר שעה 24 שעות עם שעון עגול - ראו timepicker.js) בדיוק כמו במודאל
     // "הוספת מענה רפואי" ביחידות (esuk.html וכו') - "מ-"/"עד-" - במקום הקלדה חופשית של
     // מחרוזת (בקשת המשתמש: "כפתורים ממש להזנת שעה... בפורמט של שעה כמו בהוספת חיפוק
     // בדרישות"). שדה .time-input המקורי (מוסתר, type="hidden") נשאר מקור האמת היחיד -
@@ -136,12 +137,33 @@
       const toEl = wrapper.querySelector('.time-part-to');
       const from = fromEl.value;
       const to = toEl.value;
-      const composed = (from && to) ? `${from} - ${to}` : '';
+      // גם הזנה חלקית (רק "מ-" או רק "עד-") נשמרת: בלי זה הערך נעלם ברענון הבא וניקוי של שדה אחד מחק גם את השני.
+      // ערך חלקי ("08:00 -" / "- 09:00") לא תואם את תבנית השעות המלאה, ולכן לא משתתף בבדיקת הכפילויות/הייבוא.
+      const composed = (from && to) ? `${from} - ${to}` : (from ? `${from} -` : (to ? `- ${to}` : ''));
       if (hidden.value === composed) return;
       hidden.value = composed;
       hidden.dispatchEvent(new Event('input', { bubbles: true }));
       hidden.dispatchEvent(new Event('change', { bubbles: true }));
     }
+
+    // מפרק ערך שמור ("HH:MM - HH:MM", או חלקי) לשני חלקי השעה
+    function _splitHipokTime(val) {
+      const m = String(val || '').trim().match(/^((?:[01]\d|2[0-3]):[0-5]\d)?\s*-\s*((?:[01]\d|2[0-3]):[0-5]\d)?$/);
+      return { from: m && m[1] ? m[1] : '', to: m && m[2] ? m[2] : '' };
+    }
+    // הערך המוסתר הוא מקור האמת: כל שינוי בו שלא הגיע מהבורר (ביטול/ביצוע-חוזר, טעינה) מתעדכן גם בשדות הנראים
+    document.addEventListener('input', (e) => {
+      const hidden = e.target;
+      if (!hidden || !hidden.classList || !hidden.classList.contains('time-input')) return;
+      const wrapper = hidden.closest('.cell-wrapper');
+      if (!wrapper) return;
+      const fromEl = wrapper.querySelector('.time-part-from');
+      const toEl = wrapper.querySelector('.time-part-to');
+      if (!fromEl || !toEl) return;
+      const parts = _splitHipokTime(hidden.value);
+      if (fromEl.value !== parts.from) fromEl.value = parts.from;
+      if (toEl.value !== parts.to) toEl.value = parts.to;
+    });
 
     document.addEventListener('change', (e) => {
       if (!e.target.classList || !(e.target.classList.contains('time-part-from') || e.target.classList.contains('time-part-to'))) return;
@@ -169,9 +191,9 @@
               </div>
               <textarea class="task-input" placeholder=""></textarea>
               <div class="time-range-wrap">
-                <input type="time" class="time-part time-part-from" step="1800">
+                <input type="text" class="time-part time-part-from clock24" readonly autocomplete="off" inputmode="none" placeholder="--:--" maxlength="5">
                 <span class="time-sep">-</span>
-                <input type="time" class="time-part time-part-to" step="1800">
+                <input type="text" class="time-part time-part-to clock24" readonly autocomplete="off" inputmode="none" placeholder="--:--" maxlength="5">
               </div>
               <input type="hidden" class="time-input" pattern="^([01]\\d|2[0-3]):[0-5]\\d\\s-\\s([01]\\d|2[0-3]):[0-5]\\d$">
             </div>
@@ -247,6 +269,12 @@
       }
       published = published || {};
 
+      // קריאה שנכשלה איננה "אין נתונים": לא מציגים טבלה ריקה ולא שומרים ממנה (אחרת עריכה אחת הייתה דורסת את כל המענים בשרת)
+      if (_readFailedStrict(key) || _readFailedStrict(pubKey)) { _gridShownFor['hipoktable'] = null; return; }
+      // עברו שבוע בזמן הקריאה: התוצאה של השבוע הקודם לא מוצגת על השבוע החדש
+      if (week !== currentWeek || year !== currentYear) return;
+      _gridShownFor['hipoktable'] = week + '_' + year;   // הטבלה על המסך היא של השבוע הזה - רק אז מותר לשמור ממנה
+
       document.querySelectorAll('#hipoktable .task-input').forEach((el, i) => {
         el.value = (data && data['task_' + i] !== undefined) ? data['task_' + i] : '';
         applyRomaniotRule(el);
@@ -257,9 +285,9 @@
         const wrapper = el.closest('.cell-wrapper');
         const fromEl = wrapper ? wrapper.querySelector('.time-part-from') : null;
         const toEl = wrapper ? wrapper.querySelector('.time-part-to') : null;
-        const match = timeVal.trim().match(/^((?:[01]\d|2[0-3]):[0-5]\d)\s*-\s*((?:[01]\d|2[0-3]):[0-5]\d)$/);
-        if (fromEl) fromEl.value = match ? match[1] : '';
-        if (toEl) toEl.value = match ? match[2] : '';
+        const parts = _splitHipokTime(timeVal);
+        if (fromEl) fromEl.value = parts.from;
+        if (toEl) toEl.value = parts.to;
       });
 
       document.querySelectorAll('#hipoktable .cell-wrapper').forEach((wrapper, i) => {

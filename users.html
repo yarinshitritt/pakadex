@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <link rel="icon" type="image/x-icon" href="favicon.ico">
-  <link rel="stylesheet" href="style.css?v=130">
+  <link rel="stylesheet" href="style.css?v=191">
   <title>PAKADEX - ניהול הרשאות</title>
   <style>
     .users-wrap { width: 100%; }
@@ -76,6 +76,16 @@
     .unit-check-item:hover { background: #f1f5f9; }
     .unit-check-item input { cursor: pointer; }
     .unit-check-item.checked { background: #dcfce7; color: #166534; }
+    #columnDropdown { width: 240px; }
+    .unit-dropdown-panel input[type="checkbox"] { height: 16px; width: 16px; padding: 0; flex: none; }
+    #columnPanel { min-width: 300px; max-height: 420px; overflow-y: auto; }
+    .column-group { border-bottom: 1px solid var(--border-color); padding-bottom: 6px; margin-bottom: 4px; }
+    .column-group:last-child { border-bottom: none; margin-bottom: 0; }
+    .column-group-title { font-weight: 800; font-size: 13px; color: #0f172a; padding: 4px 8px 2px; }
+    .column-group .unit-check-item.all-item { font-weight: 800; }
+    .column-tag { font-size: 11px; font-weight: 600; color: #64748b; }
+    .column-hint { font-size: 11.5px; font-weight: 600; color: #475569; padding: 2px 8px 6px; white-space: normal; max-width: 300px; }
+    .column-summary { margin-top: 4px; font-size: 12px; font-weight: 700; color: #0f766e; }
     .users-card-header {
       display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 14px;
     }
@@ -142,6 +152,15 @@
               </div>
             </div>
           </div>
+          <div class="field" id="columnWrap" style="display:none;">
+            <label>עמודות</label>
+            <div class="unit-dropdown" id="columnDropdown">
+              <button type="button" class="unit-dropdown-btn" onclick="toggleColumnDropdown(event)">
+                <span id="columnDropdownLabel">הכל</span> <span class="unit-dropdown-arrow">▾</span>
+              </button>
+              <div id="columnPanel" class="unit-dropdown-panel"></div>
+            </div>
+          </div>
           <button class="save-user-btn" onclick="submitUser()">שמור</button>
           <button class="clear-btn" onclick="clearForm()">נקה</button>
         </div>
@@ -174,10 +193,10 @@
     </div>
   </div>
 
-  <script src="config.js?v=130"></script>
-  <script src="sharepointService.js?v=130"></script>
-  <script src="auth.js?v=130"></script>
-  <script src="script.js?v=130"></script>
+  <script src="config.js?v=191"></script>
+  <script src="sharepointService.js?v=191"></script>
+  <script src="auth.js?v=191"></script>
+  <script src="script.js?v=191"></script>
 
   <script>
     // מסך זה פתוח למנהל בלבד
@@ -208,6 +227,84 @@
     function onRoleChange() {
       const role = document.getElementById('roleField').value;
       document.getElementById('unitWrap').style.display = (role === 'unit') ? 'flex' : 'none';
+      renderColumnPanel();
+    }
+
+    /* ---------- הרשאה לפי עמודה: לכל יחידה שנבחרה "הכל" (ברירת מחדל) או עמודות מסוימות ---------- */
+    // יחידה -> null ("הכל") או Set של מזהי עמודות
+    let columnState = {};
+
+    function toggleColumnDropdown(e) {
+      e.stopPropagation();
+      const dd = document.getElementById('columnDropdown');
+      const opening = !dd.classList.contains('open');
+      document.getElementById('unitDropdown').classList.remove('open');
+      dd.classList.toggle('open');
+      // העמודות משתנות כשהמנהל מוסיף/מסיר פלוגות - קוראים את הרשימה העדכנית בכל פתיחה
+      if (opening && typeof refreshCompanyRoster === 'function') refreshCompanyRoster().then(renderColumnPanel).catch(() => {});
+    }
+    document.addEventListener('click', (e) => {
+      const dd = document.getElementById('columnDropdown');
+      if (dd && dd.classList.contains('open') && !dd.contains(e.target)) dd.classList.remove('open');
+    });
+
+    function renderColumnPanel() {
+      const wrap = document.getElementById('columnWrap');
+      const panel = document.getElementById('columnPanel');
+      if (!wrap || !panel) return;
+      const units = document.getElementById('roleField').value === 'unit' ? getCheckedUnits() : [];
+      wrap.style.display = units.length ? 'flex' : 'none';
+      units.forEach(u => { if (!(u in columnState)) columnState[u] = null; });
+      panel.innerHTML = '<div class="column-hint">"הכל" - הרשאה כללית ליחידה. בחירת עמודות - עריכה של העמודות שנבחרו בלבד, בלי "שמור ומוכן לייבוא".</div>' + units.map(u => {
+        const state = columnState[u];
+        const options = getUnitColumnOptions(u, state || new Set());
+        const items = options.map(o => `
+          <label class="unit-check-item${state && state.has(o.ck) ? ' checked' : ''}">
+            <input type="checkbox" data-unit="${u}" data-ck="${escapeHtml(o.ck)}"${state && state.has(o.ck) ? ' checked' : ''} onchange="onColumnToggle(this)">
+            ${escapeHtml(o.label)}${o.tag ? ` <span class="column-tag">(${escapeHtml(o.tag)})</span>` : ''}
+          </label>`).join('');
+        return `
+          <div class="column-group" data-unit="${u}">
+            <div class="column-group-title">${escapeHtml(AUTH.UNITS[u] || u)}</div>
+            <label class="unit-check-item all-item${state === null ? ' checked' : ''}">
+              <input type="checkbox" data-unit="${u}" data-all="1"${state === null ? ' checked' : ''} onchange="onColumnAll(this)"> הכל
+            </label>
+            ${items}
+          </div>`;
+      }).join('');
+      updateColumnDropdownLabel(units);
+    }
+
+    function onColumnAll(box) {
+      columnState[box.dataset.unit] = box.checked ? null : new Set();
+      renderColumnPanel();
+    }
+
+    function onColumnToggle(box) {
+      const u = box.dataset.unit;
+      if (!(columnState[u] instanceof Set)) columnState[u] = new Set();
+      if (box.checked) columnState[u].add(box.dataset.ck);
+      else columnState[u].delete(box.dataset.ck);
+      renderColumnPanel();
+    }
+
+    function updateColumnDropdownLabel(units) {
+      const parts = units.filter(u => columnState[u] instanceof Set)
+        .map(u => `${UNIT_SHORT_NAMES[u] || u}: ${columnState[u].size ? columnState[u].size + ' עמודות' : 'לא נבחרו'}`);
+      document.getElementById('columnDropdownLabel').textContent = parts.length ? parts.join(' · ') : 'הכל';
+    }
+
+    function columnsForSave(units) {
+      const out = {};
+      units.forEach(u => { if (columnState[u] instanceof Set) out[u] = Array.from(columnState[u]); });
+      return out;
+    }
+
+    function columnSummary(user) {
+      if (user.role !== 'unit' || !user.columns) return '';
+      const units = Array.isArray(user.unit) ? user.unit : [user.unit];
+      return units.filter(u => Array.isArray(user.columns[u]))
+        .map(u => `${UNIT_SHORT_NAMES[u] || u}: ${user.columns[u].map(ck => getColumnLabel(u, ck)).join(', ')}`).join(' · ');
     }
 
     const UNIT_SHORT_NAMES = { esuk: 'איסו"ק', hirg: 'חיר"ג', pikud: 'פיקוד', tazam: 'תצ"מ', bahalag: 'מפח"ט' };
@@ -231,7 +328,9 @@
 
     function onUnitCheckChange(checkbox) {
       checkbox.closest('.unit-check-item').classList.toggle('checked', checkbox.checked);
+      if (!checkbox.checked) delete columnState[checkbox.value];   // יחידה שנבחרת מחדש מתחילה מ"הכל"
       updateUnitDropdownLabel();
+      renderColumnPanel();
     }
 
     function getCheckedUnits() {
@@ -252,6 +351,7 @@
       document.getElementById('nameField').value = '';
       document.getElementById('jobTitleField').value = '';
       document.getElementById('roleField').value = 'admin';
+      columnState = {};
       setCheckedUnits([]);
       onRoleChange();
       document.getElementById('pnField').focus();
@@ -263,7 +363,8 @@
         name: document.getElementById('nameField').value,
         jobTitle: document.getElementById('jobTitleField').value,
         role: document.getElementById('roleField').value,
-        unit: getCheckedUnits()
+        unit: getCheckedUnits(),
+        columns: columnsForSave(getCheckedUnits())
       });
 
       if (!res.ok) { showMsg(res.error, true); return; }
@@ -295,8 +396,11 @@
       document.getElementById('nameField').value = u.name || '';
       document.getElementById('jobTitleField').value = u.jobTitle || '';
       document.getElementById('roleField').value = u.role;
-      onRoleChange();
+      columnState = {};
+      if (u.role === 'unit' && u.columns) Object.keys(u.columns).forEach(k => { if (Array.isArray(u.columns[k])) columnState[k] = new Set(u.columns[k]); });
       setCheckedUnits(u.role === 'unit' ? u.unit : []);
+      onRoleChange();
+      if (typeof refreshCompanyRoster === 'function') refreshCompanyRoster().then(renderColumnPanel).catch(() => {});
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
 
@@ -350,7 +454,7 @@
             <td style="font-weight:800; letter-spacing:1px;">${escapeHtml(u.pn)}${isMe ? ' <span style="color:#0284c7; font-size:11px;">(אני)</span>' : ''}</td>
             <td>${escapeHtml(u.name) || '—'}</td>
             <td>${escapeHtml(u.jobTitle) || '—'}</td>
-            <td><span class="role-chip role-${u.role}">${label}</span></td>
+            <td><span class="role-chip role-${u.role}">${label}</span>${columnSummary(u) ? `<div class="column-summary">${escapeHtml(columnSummary(u))}</div>` : ''}</td>
             <td>
               <button class="row-btn edit-btn" onclick="editUser('${u.pn}')">ערוך</button>
               <button class="row-btn del-btn" onclick="deleteUser('${u.pn}')">הסר</button>
@@ -362,7 +466,9 @@
     if (ACCESS_GRANTED) {
       (async () => {
         try { if (typeof DataService !== 'undefined') await AUTH.refreshUsers(); } catch (e) {}
+        try { if (typeof refreshCompanyRoster === 'function') await refreshCompanyRoster(); } catch (e) {}
         renderUsers();
+        renderColumnPanel();
       })();
       renderUsers();
       onRoleChange();

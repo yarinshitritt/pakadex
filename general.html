@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <link rel="icon" type="image/x-icon" href="favicon.ico">
-  <link rel="stylesheet" href="style.css?v=130">
+  <link rel="stylesheet" href="style.css?v=191">
   <title>PAKADEX - טבלאות גאנט</title>
   <style>
     .excel-note {
@@ -34,6 +34,10 @@
     }
     .week-btn.inactive small { color: #64748b; }
     .week-btn.inactive .dot { color: #16a34a; }
+    /* השבוע הנוכחי (לפי התאריך של היום): ירוק; כשהוא גם הנבחר - טבעת ירוקה סביב הכפתור הכחול */
+    .week-btn.inactive.real-current { background: #16a34a; border-color: #15803d; color: #fff; }
+    .week-btn.inactive.real-current small, .week-btn.inactive.real-current .dot { color: #dcfce7; }
+    .week-btn:not(.inactive).real-current { outline: 3px solid #16a34a; outline-offset: 2px; }
 
     .excel-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-right: auto; }
     .excel-upload-btn {
@@ -99,10 +103,10 @@
     </div>
   </div>
 
-  <script src="config.js?v=130"></script>
-  <script src="sharepointService.js?v=130"></script>
-  <script src="auth.js?v=130"></script>
-  <script src="script.js?v=130"></script>
+  <script src="config.js?v=191"></script>
+  <script src="sharepointService.js?v=191"></script>
+  <script src="auth.js?v=191"></script>
+  <script src="script.js?v=191"></script>
 
   <script>
     // הניווט (הבא/הקודם) עדיין מדלג 3 שבועות בכל פעם - אבל כל שבוע בתוך הטווח מקבל כפתור
@@ -135,7 +139,9 @@
     }
 
     async function initWeeks() {
-      const wy = (typeof getCurrentWeekAndYear === 'function') ? getCurrentWeekAndYear() : { week: 1, year: new Date().getFullYear() };
+      // מתחילים מהשבוע שהמשתמש צופה בו (נשמר בין העמודים), ואם אין - מהשבוע הנוכחי האמיתי
+      const viewed = (typeof loadViewedWeek === 'function') ? loadViewedWeek() : null;
+      const wy = viewed || ((typeof getCurrentWeekAndYear === 'function') ? getCurrentWeekAndYear() : { week: 1, year: new Date().getFullYear() });
       baseWeek = wy.week;
       curYear = wy.year;
       selectedWeek = baseWeek;
@@ -152,6 +158,7 @@
       // ברירת מחדל בכל מעבר טווח: השבוע הראשון בטווח החדש - אין טעם להשאיר נבחר שבוע
       // שכבר לא נמצא בטווח המוצג.
       selectedWeek = baseWeek;
+      if (typeof saveViewedWeek === 'function') saveViewedWeek(selectedWeek, curYear);
       await renderWeekButtons();
       await loadGroupFile();
     }
@@ -164,6 +171,7 @@
       if (baseWeek < 1) baseWeek = 1;
       if (baseWeek > maxWeek) baseWeek = maxWeek;
       selectedWeek = baseWeek;
+      if (typeof saveViewedWeek === 'function') saveViewedWeek(selectedWeek, curYear);
       await renderWeekButtons();
       await loadGroupFile();
     }
@@ -191,7 +199,8 @@
       const buttons = await Promise.all(weeks.map(async w => {
         const hasFile = !!(await getStoredFileForWeek(w));
         const isActive = w === selectedWeek;
-        return `<button type="button" class="week-btn${isActive ? '' : ' inactive'}" onclick="selectWeek(${w})">שבוע ${w} ${hasFile ? '<span class="dot">●</span>' : ''}<small>${curYear}</small></button>`;
+        const isReal = (typeof _isRealCurrentWeek === 'function') && _isRealCurrentWeek(w, curYear);
+        return `<button type="button" class="week-btn${isActive ? '' : ' inactive'}${isReal ? ' real-current' : ''}"${isReal ? ' title="השבוע הנוכחי"' : ''} onclick="selectWeek(${w})">שבוע ${w} ${hasFile ? '<span class="dot">●</span>' : ''}<small>${curYear}</small></button>`;
       }));
       cont.innerHTML = buttons.join('');
     }

@@ -558,3 +558,8 @@ td.test:hover .row-delete-icon,
 #keshertable thead tr:first-child th[style*="#004d56"], #optictable thead tr:first-child th[style*="#004d56"] { background-color: #c5cad3 !important; color: #000000 !important; }
 /* כותרת עמודת הסה"כ בטבלאות הדרישה של הגדודים - אפור כהה מהתאים */
 .keshertable:not(#keshertable) thead tr th.unit-total-th, .optictable:not(#optictable) thead tr th.unit-total-th { background-color: #c5cad3 !important; color: #000000 !important; }
+
+/* טבלאות ההקצאות בעמודי היחידה: הערכים גדולים ביחס למשבצת, לקריאה נוחה */
+#haktzaot tbody td {
+  font-size: 20px !important;
+}

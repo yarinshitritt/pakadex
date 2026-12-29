@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <link rel="icon" type="image/x-icon" href="favicon.ico">
-  <link rel="stylesheet" href="style.css?v=191">
+  <link rel="stylesheet" href="style.css?v=217">
   <title>PAKADEX - טבלאות גאנט</title>
   <style>
     .excel-note {
@@ -103,27 +103,21 @@
     </div>
   </div>
 
-  <script src="config.js?v=191"></script>
-  <script src="sharepointService.js?v=191"></script>
-  <script src="auth.js?v=191"></script>
-  <script src="script.js?v=191"></script>
+  <script src="config.js?v=217"></script>
+  <script src="sharepointService.js?v=217"></script>
+  <script src="auth.js?v=217"></script>
+  <script src="script.js?v=217"></script>
 
   <script>
     // הניווט (הבא/הקודם) עדיין מדלג 3 שבועות בכל פעם - אבל כל שבוע בתוך הטווח מקבל כפתור
     // וקובץ אקסל נפרדים משלו (בקשת המפקדים), במקום קובץ אחד משותף לכל השלושה.
     const GROUP_SIZE = 3;
-    let baseWeek, curYear, selectedWeek;
+    let baseWeek, baseYear;       // תחילת הטווח המוצג
+    let selectedWeek, curYear;    // השבוע הנבחר (curYear = השנה שלו)
 
-    // רשימת השבועות הבודדים שבטווח הנוכחי (למשל [40,41,42]) - חתוכה בקצה השנה.
+    // השבועות שבטווח הנוכחי - רצופים גם מעבר לסוף השנה (למשל 52/2026, 1/2027, 2/2027).
     function weeksInCurrentGroup() {
-      const maxWeek = (typeof getWeeksInYear === 'function') ? getWeeksInYear(curYear) : 52;
-      const weeks = [];
-      for (let i = 0; i < GROUP_SIZE; i++) {
-        const w = baseWeek + i;
-        if (w > maxWeek) break;
-        weeks.push(w);
-      }
-      return weeks;
+      return Array.from({ length: GROUP_SIZE }, (_, i) => _coAddWeeks({ w: baseWeek, y: baseYear }, i));
     }
 
     // מפתח שמירה לפי שבוע בודד - כל שבוע בטווח שומר קובץ אקסל עצמאי משלו.
@@ -143,41 +137,31 @@
       const viewed = (typeof loadViewedWeek === 'function') ? loadViewedWeek() : null;
       const wy = viewed || ((typeof getCurrentWeekAndYear === 'function') ? getCurrentWeekAndYear() : { week: 1, year: new Date().getFullYear() });
       baseWeek = wy.week;
+      baseYear = wy.year;
+      selectedWeek = wy.week;
       curYear = wy.year;
-      selectedWeek = baseWeek;
       applyExcelPermissions();
       await renderWeekButtons();
       await loadGroupFile();
     }
 
-    async function shiftWeeks(delta) {
-      baseWeek += delta;
-      const maxWeek = (typeof getWeeksInYear === 'function') ? getWeeksInYear(curYear) : 52;
-      if (baseWeek < 1) baseWeek = 1;
-      if (baseWeek > maxWeek) baseWeek = maxWeek;
-      // ברירת מחדל בכל מעבר טווח: השבוע הראשון בטווח החדש - אין טעם להשאיר נבחר שבוע
-      // שכבר לא נמצא בטווח המוצג.
-      selectedWeek = baseWeek;
-      if (typeof saveViewedWeek === 'function') saveViewedWeek(selectedWeek, curYear);
-      await renderWeekButtons();
-      await loadGroupFile();
+    function shiftWeeks(delta) {
+      const next = _coAddWeeks({ w: baseWeek, y: baseYear }, delta);
+      return selectWeek(next.w, next.y);
     }
 
     // בחירת שבוע מזיזה את תחילת הרשימה לשבוע שנבחר (הוא הופך לראשון, ואחריו 2 השבועות
     // הבאים) - כלומר הרשימה "מתגלגלת" עם השבוע הנבחר, ולא רק מסמנת אותו בתוך טווח קבוע.
-    async function selectWeek(week) {
-      baseWeek = week;
-      const maxWeek = (typeof getWeeksInYear === 'function') ? getWeeksInYear(curYear) : 52;
-      if (baseWeek < 1) baseWeek = 1;
-      if (baseWeek > maxWeek) baseWeek = maxWeek;
-      selectedWeek = baseWeek;
-      if (typeof saveViewedWeek === 'function') saveViewedWeek(selectedWeek, curYear);
+    async function selectWeek(week, year) {
+      baseWeek = selectedWeek = week;
+      baseYear = curYear = year;
+      if (typeof saveViewedWeek === 'function') saveViewedWeek(week, year);
       await renderWeekButtons();
       await loadGroupFile();
     }
 
-    async function getStoredFileForWeek(week) {
-      const key = excelKey(week, curYear);
+    async function getStoredFileForWeek(week, year) {
+      const key = excelKey(week, year);
       if (typeof DataService !== 'undefined') {
         return await DataService.getItem(key);
       }
@@ -185,8 +169,17 @@
       return raw ? JSON.parse(raw) : null;
     }
 
-    async function getStoredFile() {
-      return await getStoredFileForWeek(selectedWeek);
+    // אילו שבועות יש להם קובץ, לפי פרטי הקובץ בשרת - בלי להוריד את הקבצים עצמם (כל אחד מגה-בייטים).
+    // מקבלת [{w, y}] ומחזירה מערך גדלים בבייטים באותו סדר; 0 = אין קובץ. קובץ שנמחק נשאר בשרת עם התוכן "null"
+    // (כמה בייטים). null = לא ניתן לדעת (הקריאה לשרת נכשלה).
+    async function getFileSizes(weeks) {
+      if (typeof DataService !== 'undefined' && DataService._isRemote()) {
+        const found = await Promise.all(weeks.map(x => DataService.getRemoteSize(excelKey(x.w, x.y))));
+        return found.includes(null) ? null : found.map(n => (n > 16 ? n : 0));
+      }
+      const sizes = [];
+      for (const x of weeks) { const f = await getStoredFileForWeek(x.w, x.y); sizes.push(f ? (f.b64 || '').length : 0); }
+      return sizes;
     }
 
     // מרנדרת כפתור נפרד לכל שבוע בטווח הנוכחי (לא כפתור אחד משותף) - לחיצה על שבוע בוחרת
@@ -194,15 +187,20 @@
     async function renderWeekButtons() {
       const cont = document.getElementById('weekButtons');
       const weeks = weeksInCurrentGroup();
-      if (!weeks.includes(selectedWeek)) selectedWeek = weeks[0];
-
-      const buttons = await Promise.all(weeks.map(async w => {
-        const hasFile = !!(await getStoredFileForWeek(w));
-        const isActive = w === selectedWeek;
-        const isReal = (typeof _isRealCurrentWeek === 'function') && _isRealCurrentWeek(w, curYear);
-        return `<button type="button" class="week-btn${isActive ? '' : ' inactive'}${isReal ? ' real-current' : ''}"${isReal ? ' title="השבוע הנוכחי"' : ''} onclick="selectWeek(${w})">שבוע ${w} ${hasFile ? '<span class="dot">●</span>' : ''}<small>${curYear}</small></button>`;
-      }));
-      cont.innerHTML = buttons.join('');
+      const paint = (sizes) => {
+        cont.innerHTML = weeks.map((x, i) => {
+          const hasFile = !!(sizes && sizes[i]);
+          const isActive = x.w === selectedWeek && x.y === curYear;
+          const isReal = (typeof _isRealCurrentWeek === 'function') && _isRealCurrentWeek(x.w, x.y);
+          return `<button type="button" class="week-btn${isActive ? '' : ' inactive'}${isReal ? ' real-current' : ''}"${isReal ? ' title="השבוע הנוכחי"' : ''} onclick="selectWeek(${x.w}, ${x.y})">שבוע ${x.w} ${hasFile ? '<span class="dot">●</span>' : ''}<small>${x.y}</small></button>`;
+        }).join('');
+        _showWeekRange(selectedWeek, curYear);
+      };
+      // הכפתורים מוצגים מיד; הנקודה "יש קובץ" נוספת כשהשרת עונה
+      paint(null);
+      const group = `${baseWeek}_${baseYear}`;
+      const sizes = await getFileSizes(weeks);
+      if (group === `${baseWeek}_${baseYear}`) paint(sizes);
     }
 
     function onFileChosen(e) {
@@ -210,13 +208,14 @@
       const file = e.target.files[0];
       if (!file) return;
       const reader = new FileReader();
+      const key = excelKey(selectedWeek, curYear);   // השבוע שנבחר ברגע הבחירה, גם אם עוברים שבוע בזמן הקריאה
       reader.onload = async (ev) => {
         const b64 = ev.target.result.split(',')[1] || '';
-        const key = excelKey(selectedWeek, curYear);
         const data = { name: file.name, b64, updatedAt: Date.now() };
         try {
-          if (typeof DataService !== 'undefined') { await DataService.setItem(key, data); }
-          else { localStorage.setItem(key, JSON.stringify(data)); }
+          if (typeof DataService !== 'undefined') {
+            if (!(await DataService.writeServer(key, data))) { alert('העלאת הקובץ לשרת נכשלה. נסה שוב.'); return; }
+          } else { localStorage.setItem(key, JSON.stringify(data)); }
         } catch (err) {
           alert('שגיאה בשמירת הקובץ (ייתכן שהוא גדול מדי לאחסון המקומי).');
           return;
@@ -236,19 +235,27 @@
 
       const rangeText = `שבוע ${selectedWeek}`;
 
-      const stored = await getStoredFile();
-      if (!stored) {
+      const week = selectedWeek, year = curYear;
+      const sizes = await getFileSizes([{ w: week, y: year }]);
+      if (week !== selectedWeek || year !== curYear) return;   // בינתיים נבחר שבוע אחר
+      if (!sizes) {
+        label.textContent = '';
+        viewer.innerHTML = '<div class="excel-empty"><div style="font-weight:800; font-size:18px; color:#64748b;">לא ניתן לבדוק כרגע אם יש קובץ. נסה שוב בעוד רגע.</div></div>';
+        return;
+      }
+      if (!sizes[0]) {
         label.textContent = '';
         viewer.innerHTML = '<div class="excel-empty"><div class="big">📊</div><div style="font-weight:800; font-size:18px; color:#64748b;">אין קובץ ל' + rangeText + '</div><div style="margin-top:6px;">' + (canManageExcel() ? 'לחץ "העלה קובץ לשבוע זה" כדי לטעון גיליון גאנט מהמחשב.' : 'המנהל טרם העלה קובץ לשבוע זה.') + '</div></div>';
         return;
       }
 
-      label.textContent = '📄 ' + (stored.name || 'קובץ גאנט');
+      const mb = (sizes[0] / 1048576).toFixed(1);
+      label.textContent = '📄 קובץ גאנט';
 
       viewer.innerHTML = `
         <div class="excel-empty">
           <div class="big">📗</div>
-          <div style="font-weight:800; font-size:18px; color:#334155;">${escapeHtml(stored.name) || 'קובץ גאנט'}</div>
+          <div style="font-weight:800; font-size:18px; color:#334155;">קובץ גאנט (${mb} מגה-בייט)</div>
           <div style="margin-top:6px;">הקובץ נשמר עבור ${rangeText}. לחיצה על הכפתור תוריד אותו למחשב ותפתח אותו בתוכנת הגאנט.</div>
           <button class="open-file-btn" onclick="downloadCurrentFile()">📗 פתח בגאנט</button>
         </div>`;
@@ -263,23 +270,43 @@
       return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
     }
 
+    let _fileBusy = false;   // הורדה/העלאה אחת בכל רגע: לחיצות חוזרות לא מערימות עותקים של קובץ גדול בזיכרון
     async function downloadCurrentFile() {
-      const stored = await getStoredFile();
-      if (!stored) { alert('אין קובץ לשבוע זה.'); return; }
-      const fileName = stored.name || ('week' + selectedWeek + '.xlsx');
-      const a = document.createElement('a');
-      a.href = 'data:' + excelMimeType(fileName) + ';base64,' + stored.b64;
-      a.download = fileName;
-      document.body.appendChild(a); a.click(); a.remove();
+      if (_fileBusy) return;
+      _fileBusy = true;
+      const btn = document.querySelector('.open-file-btn');
+      if (btn) { btn.disabled = true; btn.textContent = 'מוריד...'; }
+      try {
+        const week = selectedWeek;
+        const stored = await getStoredFileForWeek(week, curYear);
+        if (!stored || !stored.b64) { alert('לא ניתן להוריד את הקובץ כרגע (או שאין קובץ לשבוע זה).'); return; }
+        const fileName = stored.name || ('week' + week + '.xlsx');
+        const bin = atob(stored.b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const url = URL.createObjectURL(new Blob([bytes], { type: excelMimeType(fileName) }));
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      } finally {
+        _fileBusy = false;
+        if (btn) { btn.disabled = false; btn.textContent = '📗 פתח בגאנט'; }
+      }
     }
 
     async function deleteCurrentFile() {
       if (!canManageExcel()) return;
-      if (!(await getStoredFile())) { alert('אין קובץ לשבוע זה.'); return; }
-      if (!confirm('למחוק את קובץ הגאנט של שבוע ' + selectedWeek + '?')) return;
-      const key = excelKey(selectedWeek, curYear);
-      if (typeof DataService !== 'undefined') { await DataService.setItem(key, null); }
-      else { localStorage.removeItem(key); }
+      const week = selectedWeek, year = curYear;
+      const sizes = await getFileSizes([{ w: week, y: year }]);
+      if (!sizes) { alert('לא ניתן למחוק כרגע - אין חיבור לשרת.'); return; }
+      if (!sizes[0]) { alert('אין קובץ לשבוע זה.'); return; }
+      if (!confirm('למחוק את קובץ הגאנט של שבוע ' + week + '?')) return;
+      const key = excelKey(week, year);
+      if (typeof DataService !== 'undefined') {
+        if (!(await DataService.writeServer(key, null))) alert('המחיקה נכשלה. נסה שוב.');
+      } else localStorage.removeItem(key);
       await renderWeekButtons();
       await loadGroupFile();
     }

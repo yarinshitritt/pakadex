@@ -94,6 +94,8 @@ function savePendingImportIndexes(tableId, week, year, indexes) {
 ================================ */
 let currentWeek = 1;
 let currentYear = new Date().getFullYear();
+// השנה שבה התחילו להצטבר נתונים במערכת - עד אליה הולכים אחורה כשמחפשים את רשימת האמצעים האחרונה
+const FIRST_DATA_YEAR = 2025;
 const tableWeeks = {};
 
 let _storageErrorNotified = false;
@@ -517,20 +519,13 @@ const JEWISH_HOLIDAYS_TABLE = [
 ];
 
 /**
- * מחשבת את יום ראשון (תחילת השבוע כפי שמוצג בטבלאות - עמודת "ראשון") עבור שבוע/שנה נתונים,
- * לפי אותו חישוב ISO-8601 שמניב את מספר השבוע (getISOWeekInfo) - יום ב' של שבוע ISO, פחות
- * יום אחד. הופכת (week, year) -> תאריך, בניגוד ל-getISOWeekInfo שהופכת תאריך -> (week, year).
+ * יום ראשון (תחילת השבוע כפי שמוצג בטבלאות) של שבוע/שנה נתונים. שבוע 1 הוא השבוע (ראשון עד שבת) שבו חל 1 בינואר,
+ * ולכן למשל 27.12.2026 - 2.1.2027 הוא כבר שבוע 1 של 2027. הפוכה ל-getWeekInfo (תאריך -> שבוע/שנה).
  * @returns {Date} תאריך יום ראשון (UTC חצות)
  */
 function _getWeekStartDate(week, year) {
-  const jan4 = new Date(Date.UTC(year, 0, 4));
-  const jan4Day = jan4.getUTCDay() || 7;
-  const week1Monday = new Date(jan4);
-  week1Monday.setUTCDate(jan4.getUTCDate() - (jan4Day - 1));
-  const targetMonday = new Date(week1Monday);
-  targetMonday.setUTCDate(week1Monday.getUTCDate() + (week - 1) * 7);
-  const sunday = new Date(targetMonday);
-  sunday.setUTCDate(targetMonday.getUTCDate() - 1);
+  const sunday = new Date(Date.UTC(year, 0, 1));
+  sunday.setUTCDate(sunday.getUTCDate() - sunday.getUTCDay() + (week - 1) * 7);
   return sunday;
 }
 
@@ -905,39 +900,33 @@ function toggleMenu(menuId) {
 ================================ */
 
 /**
- * מחשבת את מספר השבוע (ISO-8601) והשנה של תאריך נתון.
+ * מספר השבוע והשנה של תאריך נתון (שבוע ראשון-שבת; השנה היא השנה שבה חלה השבת של אותו שבוע).
  * @param {Date} date
  * @returns {{week: number, year: number}}
  */
-function getISOWeekInfo(date) {
-  const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
-  const dayNum = d.getUTCDay() || 7;
-  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
-  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
-  const weekNo = Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
-  return { week: weekNo, year: d.getUTCFullYear() };
+function getWeekInfo(date) {
+  const day = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+  const sunday = day - new Date(day).getUTCDay() * 86400000;
+  const year = new Date(sunday + 6 * 86400000).getUTCFullYear();
+  const week = Math.round((sunday - _getWeekStartDate(1, year).getTime()) / (7 * 86400000)) + 1;
+  return { week, year };
 }
 
 /**
- * מספר השבועות בשנה - קבוע תמיד על 52 (לא לפי תקן ISO-8601, שבחלק מהשנים היה מחשב 53
- * ומייצר שבוע נוסף שלא מתאים למבנה הטבלאות/ניווט הקבוע של המערכת).
+ * מספר השבועות בשנה: 52, ובשנים מסוימות (למשל 2028) 53.
  * @param {number} year
- * @returns {number} 52 תמיד
+ * @returns {number}
  */
 function getWeeksInYear(year) {
-  return 52;
+  return Math.round((_getWeekStartDate(1, year + 1) - _getWeekStartDate(1, year)) / (7 * 86400000));
 }
 
 /**
- * מחשבת את מספר השבוע והשנה הנוכחיים לפי תקן ISO-8601 הבינלאומי.
+ * מספר השבוע והשנה הנוכחיים.
  * @returns {{week: number, year: number}} אובייקט המכיל את השבוע והשנה
  */
 function getCurrentWeekAndYear() {
-  // השבוע בטבלאות מתחיל ביום ראשון (ראו _getWeekStartDate), לא ביום שני כמו בתקן ISO: ביום ראשון כבר "השבוע" הבא
-  const now = new Date();
-  const info = getISOWeekInfo(now.getDay() === 0 ? new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1) : now);
-  const maxWeek = getWeeksInYear(info.year);
-  return { week: Math.min(Math.max(info.week, 1), maxWeek), year: info.year };
+  return getWeekInfo(new Date());
 }
 
 /**
@@ -3176,6 +3165,61 @@ window.addEventListener('resize', () => {
   }, 200);
 });
 
+/** תאריכי השבוע (ראשון עד שבת), למשל "שבוע 2: מ-3.1 עד 9.1.2027" (השנה מופיעה פעמיים רק בשבוע שחוצה שנה) */
+function _weekRangeText(week, year) {
+  const start = _getWeekStartDate(week, year);
+  const end = new Date(start.getTime() + 6 * 86400000);
+  const day = (d) => `${d.getUTCDate()}.${d.getUTCMonth() + 1}`;
+  const from = start.getUTCFullYear() === end.getUTCFullYear() ? day(start) : `${day(start)}.${start.getUTCFullYear()}`;
+  return `שבוע ${week}: מ-${from} עד ${day(end)}.${end.getUTCFullYear()}`;
+}
+
+let _weekRangeEl = null;
+
+/** מציגה את תאריכי השבוע בלי להזיז את הטבלה */
+function _showWeekRange(week, year) {
+  if (!_weekRangeEl) {
+    _weekRangeEl = document.createElement('div');
+    _weekRangeEl.className = 'week-range-banner';
+    window.addEventListener('resize', _placeWeekRange);
+    // כיווץ תפריט הצד משנה את רוחב שורת הכפתורים בלי לשנות את גודל החלון
+    const row = document.querySelector('.week-copy-btn')?.parentElement.parentElement;
+    if (row && window.ResizeObserver) new ResizeObserver(_placeWeekRange).observe(row);
+  }
+  _weekRangeEl.textContent = _weekRangeText(week, year);
+  _placeWeekRange();
+  setTimeout(_placeWeekRange, 500);   // כפתורים שנוספים לשורה אחרי הטעינה (ערוך, חיפוש)
+}
+
+/**
+ * בקשר/אופטיקה: בין הכפתורים שמעל הטבלה, אם יש שם מקום.
+ * אחרת (מסך צר, או עמוד בלי שורת כפתורים כזו): כתווית צמודה לתחתית הסרגל העליון.
+ */
+function _placeWeekRange() {
+  const banner = _weekRangeEl;
+  const header = document.querySelector('.toolbar-row');
+  if (!banner || !header) return;
+  const page = window.location.pathname.split('/').pop();
+  const copyBtn = (page === 'kesher.html' || page === 'optic.html') ? document.querySelector('.week-copy-btn') : null;
+  if (copyBtn) {
+    // מנסים בין הכפתורים, ובודקים בפועל שלא נוצרה חפיפה ושאף כפתור לא נדחק החוצה
+    const group = copyBtn.parentElement;
+    const row = group.parentElement;
+    row.insertBefore(banner, group);
+    const bounds = row.getBoundingClientRect();
+    const b = banner.getBoundingClientRect();
+    const fits = [...row.querySelectorAll('button, input, select')].every((el) => {
+      const r = el.getBoundingClientRect();
+      if (!r.width) return true;
+      const inside = r.left >= bounds.left - 1 && r.right <= bounds.right + 1;
+      const overlaps = r.left < b.right && r.right > b.left && r.top < b.bottom && r.bottom > b.top;
+      return inside && !overlaps;
+    });
+    if (fits) return;
+  }
+  header.appendChild(banner);
+}
+
 function renderPageNumbers() {
   const containers = ['pageNumbers', 'pageNumbers-optic', 'pageNumbers2'];
   containers.forEach(id => {
@@ -3196,6 +3240,7 @@ function renderPageNumbers() {
         if (_isRealCurrentWeek(week, year)) { btn.classList.add('real-current-week'); btn.title = 'השבוע הנוכחי'; }
         container.appendChild(btn);
       }
+      _showWeekRange(currentWeek, currentYear);
     }
   });
 }
@@ -4134,7 +4179,7 @@ async function _ensureInheritedRowList(category, week, year) {
   if (typeof DataService === 'undefined' || typeof DataService.listRemoteKeys !== 'function') return;
   if (Date.now() - _rowKeysListCache.at > 60000) _rowKeysListCache = { at: Date.now(), keys: await DataService.listRemoteKeys() };
   const keys = _rowKeysListCache.keys;
-  if (!keys) return;
+  if (!keys) { await _probeInheritedRowList(category, week, year); return; }
   const re = new RegExp('^rowList_' + category + '_week(\\d+)_year(\\d{4})$');
   const here = year * 100 + week;
   let best = null;
@@ -4145,6 +4190,31 @@ async function _ensureInheritedRowList(category, week, year) {
     if (ord < here && (!best || ord > best.ord)) best = { key: k, ord };
   });
   if (best) await fetchTableData(best.key);
+}
+
+// כשרשימת התיקייה לא זמינה (SharePoint חוסם רשימה של תיקייה עם אלפי קבצים) - מחפשים אחורה שבוע-שבוע את
+// רשימת האמצעים האחרונה. בלי זה מחשב חדש היה מציג את רשימת ברירת המחדל, והנתונים (לפי מספר שורה) היו זזים.
+const _rowProbeCache = {};
+async function _probeInheritedRowList(category, week, year) {
+  if (!DataService._isRemote()) return;
+  const id = `${category}|${week}|${year}`;
+  const hit = _rowProbeCache[id];
+  if (hit && hit.key) { await fetchTableData(hit.key); return; }
+  if (hit && Date.now() - hit.at < 600000) return;
+  // 26 השבועות האחרונים, ואחריהם השבוע האחרון של כל שנה קודמת (הוספה/מחיקה של אמצעי כותבת עד סוף השנה)
+  const candidates = [];
+  let w = week, y = year, key = null;
+  for (let i = 0; i < 26; i++) {
+    if (--w < 1) { y--; w = getWeeksInYear(y); }
+    candidates.push(getRowsStorageKey(category, w, y));
+  }
+  for (let older = y - 1; older >= FIRST_DATA_YEAR; older--) candidates.push(getRowsStorageKey(category, getWeeksInYear(older), older));
+  for (const candidate of candidates) {
+    const list = await fetchTableData(candidate);
+    if (DataService.readFailed(candidate)) return;   // השרת לא זמין - ננסה שוב בריענון הבא
+    if (Array.isArray(list) && list.length) { key = candidate; break; }
+  }
+  _rowProbeCache[id] = { key, at: Date.now() };
 }
 
 async function refreshRowListsCache() {
@@ -4225,7 +4295,7 @@ function getRowsForWeek(category, week, year) {
 
   if (week > 1) {
     return getRowsForWeek(category, week - 1, year);
-  } else if (year > new Date().getFullYear() - 2) {
+  } else if (year > FIRST_DATA_YEAR) {
     // גם כשבשבוע האחרון של השנה הקודמת אין רשימה משלו - ממשיכים אחורה עד הרשימה הקרובה ביותר
     return getRowsForWeek(category, getWeeksInYear(year - 1), year - 1);
   }
@@ -5190,10 +5260,10 @@ function openEditCompanyModal(id) {
     <label class="co-radio"><input type="radio" name="co-edit-mode" value="perm" ${limited ? '' : 'checked'}> קבועה - ללא הגבלת סיום</label>
     <label class="co-radio"><input type="radio" name="co-edit-mode" value="limited" ${limited ? 'checked' : ''}> לתקופה מוגבלת</label>
     <div class="co-weeks-row"><span>משבוע</span>
-      <input type="number" id="co-edit-from-w" class="co-input co-input-sm" min="1" max="52" value="${c.from.w}">
+      <input type="number" id="co-edit-from-w" class="co-input co-input-sm" min="1" max="${getWeeksInYear(c.from.y)}" value="${c.from.w}">
       <span>שנה</span><input type="number" id="co-edit-from-y" class="co-input co-input-md" min="2000" max="2200" value="${c.from.y}"></div>
     <div class="co-weeks-row" id="co-edit-to-row" style="display:${limited ? 'flex' : 'none'};"><span>עד שבוע (כולל)</span>
-      <input type="number" id="co-edit-to-w" class="co-input co-input-sm" min="1" max="52" value="${to.w}">
+      <input type="number" id="co-edit-to-w" class="co-input co-input-sm" min="1" max="${getWeeksInYear(to.y)}" value="${to.w}">
       <span>שנה</span><input type="number" id="co-edit-to-y" class="co-input co-input-md" min="2000" max="2200" value="${to.y}"></div>
     <div class="co-modal-actions">
       <button type="button" class="co-btn co-btn-secondary" onclick="openCompaniesSummaryModal()">חזור</button>
@@ -5289,7 +5359,7 @@ function openRestoreCompanyModal(bn, j) {
     <h3 class="co-modal-title">שחזור פלוגה - ${escapeHtml(label)}</h3>
     <p class="co-modal-sub">הפלוגה תחזור לטבלאות של ${escapeHtml(CO_BN_NAMES[bn])} (קשר, אופטיקה ומודיעין) מהשבוע שתבחר ואילך. נתוניה בשבועות שנשמרו מאז ההסרה נמחקו - העמודה תחזור ריקה.</p>
     <div class="co-weeks-row"><span>החל משבוע</span>
-      <input type="number" id="co-restore-w" class="co-input co-input-sm" min="1" max="52" value="${wk.w}">
+      <input type="number" id="co-restore-w" class="co-input co-input-sm" min="1" max="${getWeeksInYear(wk.y)}" value="${wk.w}">
       <span>שנה</span><input type="number" id="co-restore-y" class="co-input co-input-md" min="2000" max="2200" value="${wk.y}"></div>
     <div class="co-modal-actions">
       <button type="button" class="co-btn co-btn-secondary" onclick="openCompaniesSummaryModal()">חזור</button>
@@ -9854,7 +9924,7 @@ window.onload = function () {
     if (typeof resetUndoHistory === 'function') resetUndoHistory();
     applyPermissions();
     Object.keys(_unitPending).forEach(k => _flushUnitKey(k));
-  });
+  }).finally(_finishPageWarmUp);
 
   if (typeof DataService !== 'undefined') {
     DataService.startAutoSync(async () => {
@@ -12189,3 +12259,47 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 });
+
+/**
+ * במצב שרת העותקים ב-localStorage הם מטמון בלבד, אבל הם לא נמחקו אף פעם - אחרי כמה חודשים האחסון של הדפדפן מתמלא.
+ * מפנים בכל טעינה עותקים של שבועות ישנים (הם נשלפים מהשרת כשחוזרים אליהם). לא נוגעים במה שעוד לא נשלח לשרת,
+ * בטיוטות שקיימות רק במחשב הזה (StagedDraft / col_staged) וברשימות האמצעים (rowList - נקראות ישירות בירושה בין שבועות).
+ */
+const CACHE_KEEP_WEEKS = 8;
+function _pruneOldWeekCache() {
+  if (typeof DataService === 'undefined' || !DataService._isRemote()) return 0;
+  const now = getCurrentWeekAndYear();
+  const cutoff = _getWeekStartDate(now.week, now.year).getTime() - CACHE_KEEP_WEEKS * 7 * 86400000;
+  const old = Object.keys(localStorage).filter(k => {
+    const m = /_week(\d+)_year(\d{4})(_published)?$/.exec(k);
+    if (!m || /^rowList_|StagedDraft_|_col_staged_/.test(k)) return false;
+    if (DataService.hasPendingWrite(k) || _unitPending[k]) return false;
+    return _getWeekStartDate(+m[1], +m[2]).getTime() < cutoff;
+  });
+  old.forEach(k => localStorage.removeItem(k));
+  return old.length;
+}
+try { _pruneOldWeekCache(); } catch (e) { console.warn('cache cleanup failed:', e); }
+
+/* טעינה מהירה של עמוד: זוכרים אילו קבצים העמוד קרא, ובפעם הבאה מבקשים את כולם יחד מיד עם הפתיחה
+   (ראו DataService.beginPageLoad). השבוע והשנה נשמרים כתבנית, כדי שהרשימה תתאים לכל שבוע. */
+let _warmUp = null;
+function _warmUpStoreKey() { return 'pakadex_warm_' + (window.location.pathname.split('/').pop() || 'index.html'); }
+function _startPageWarmUp() {
+  if (typeof DataService === 'undefined' || !DataService.beginPageLoad) return;
+  if (typeof AUTH !== 'undefined' && !AUTH.getSession()) return;
+  const { week, year } = loadViewedWeek() || getCurrentWeekAndYear();
+  const saved = JSON.parse(localStorage.getItem(_warmUpStoreKey()) || '[]');
+  _warmUp = { tag: `week${week}_year${year}` };
+  DataService.beginPageLoad(saved.map(k => k.replace('week{w}_year{y}', _warmUp.tag)));
+}
+function _finishPageWarmUp() {
+  if (!_warmUp) return;
+  const read = DataService.endPageLoad().filter(k => !DataService._isBigKey(k));
+  if (read.length) {
+    const list = read.slice(0, 200).map(k => k.replace(_warmUp.tag, 'week{w}_year{y}'));
+    try { localStorage.setItem(_warmUpStoreKey(), JSON.stringify(list)); } catch (e) { /* ignore */ }
+  }
+  _warmUp = null;
+}
+try { _startPageWarmUp(); } catch (e) { console.warn('page warm-up failed:', e); }

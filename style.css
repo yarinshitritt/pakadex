@@ -1336,3 +1336,30 @@ body.column-mode .own-drag-handle, body.column-mode .own-delete-icon, body.colum
 body.column-mode .table-import-btn, body.column-mode .excel-upload-btn { display: none !important; }
 @media print { .column-mode-notice { display: none !important; } }
 
+/* תאריכי השבוע המוצג - בין הכפתורים, בלי לתפוס שורה משלו */
+.week-range-banner {
+  align-self: center;
+  margin: 0 auto;
+  font-size: 13px;
+  line-height: 16px;
+  font-weight: 700;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.toolbar-row {
+  position: relative;
+}
+/* בסרגל העליון אין מקום פנוי - התווית יושבת על תחתית הסרגל ולא משנה את הגובה של שום דבר */
+.toolbar-row .week-range-banner {
+  position: absolute;
+  bottom: -8px;
+  left: 50%;
+  transform: translateX(-50%);
+  margin: 0;
+  padding: 0 14px;
+  color: #e2e8f0;
+  background: #1e293b;
+  border-radius: 0 0 8px 8px;
+  pointer-events: none;
+  z-index: 95;
+}

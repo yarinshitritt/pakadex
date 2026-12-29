@@ -211,6 +211,39 @@ table.hipoktable {
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1);
 }
 
+/* ================== מחיקת חיפוק ================== */
+/* מוצג רק במשבצת שיש בה משהו (טקסט / שעה / צבע פלוגה) */
+.hipok-cell-delete {
+  display: none;
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  border: none;
+  background: transparent;
+  padding: 0 2px;
+  cursor: pointer;
+  color: #dc2626;
+  line-height: 0;
+  opacity: 0.85;
+  z-index: 2;
+}
+
+.hipok-cell-delete:hover {
+  opacity: 1;
+}
+
+.cell-wrapper:is(.imported, .has-content, .bg-esuk, .bg-hirg, .bg-pikud, .bg-tazam, .bg-maphat) .hipok-cell-delete {
+  display: block;
+}
+
+body.readonly-mode .hipok-cell-delete {
+  display: none;
+}
+
+@media print {
+  .cell-wrapper .hipok-cell-delete { display: none !important; }
+}
+
 /* ================== מיני תפריט צבע (COLOR PICKER) ================== */
 .color-picker-toggle {
   position: absolute;

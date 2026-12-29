@@ -513,3 +513,6 @@ table[data-wide] td.req-cell.own-approved .own-drag-handle,
 table[data-wide] td.req-cell.own-approved .own-delete-icon { left: calc(100% - 100% / var(--lanes, 1) + 1px); }
 @media print { .own-drag-handle, .own-delete-icon { display: none !important; } }
 
+/* גובה שורה אחיד: בלי זה, שורה שכל הימים בה מכוסים בשיבוצים ארוכים (אין בה תיבת טקסט משלה)
+   מתכווצת, וטבלה עמוסה יוצאת נמוכה יותר מהאחרות ומשנה גודל משבוע לשבוע. */
+.hadrag-table tbody tr { height: 30px; }

@@ -120,7 +120,27 @@ const DataService = {
   _syncing: false,
 
   /** האם מוגדר שרת מרכזי (SharePoint / רשת צבאית) */
+  /**
+   * עותק שנפתח מהמחשב (file:// או localhost) כשהשרת המוגדר הוא אתר אחר: אין ממנו גישה לשרת, ולכן עובדים מול הנתונים
+   * המקומיים בלבד (אחרת כל קריאה "נכשלת" והטבלאות נשארות ריקות). בשרת האמיתי הכתובת אף פעם לא כזו.
+   */
+  _isLocalCopy() {
+    if (typeof location === 'undefined' || CONFIG.DATA_SOURCE !== 'sharepoint') return false;
+    const local = location.protocol === 'file:' || ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+    if (!local) return false;
+    try { return new URL(CONFIG.SHAREPOINT.SITE_URL, location.href).host !== location.host; } catch (e) { return false; }
+  },
+
+  /**
+   * קבצי הגאנט (אקסל מקודד, מגה-בייטים כל אחד): במצב שרת הם לא נשמרים ב-localStorage - כמה כאלה ממלאים את כל
+   * האחסון של הדפדפן (ואז שום שמירה אחרת לא נשמרת מקומית) ומכבידים על הזיכרון.
+   */
+  _isBigKey(key) {
+    return /^pakadex_excel_/.test(key) && this._isRemote();
+  },
+
   _isRemote() {
+    if (this._isLocalCopy()) return false;
     return CONFIG.DATA_SOURCE === 'sharepoint' || CONFIG.DATA_SOURCE === 'military_net';
   },
 
@@ -145,7 +165,7 @@ const DataService = {
    * טעינת נתונים לפי מפתח (Key)
    */
   async getItem(key) {
-    if (CONFIG.DATA_SOURCE === 'sharepoint') {
+    if (CONFIG.DATA_SOURCE === 'sharepoint' && !this._isLocalCopy()) {
       return await this._loadFromSharePoint(key);
     } else if (CONFIG.DATA_SOURCE === 'military_net') {
       return await this._loadFromMilitaryNet(key);
@@ -164,7 +184,7 @@ const DataService = {
   async setItem(key, data) {
     // מעדכנים קודם כל במטמון וב-localStorage לגיבוי (סינכרוני, לפני כל await)
     try {
-      localStorage.setItem(key, JSON.stringify(data));
+      if (!this._isBigKey(key)) localStorage.setItem(key, JSON.stringify(data));
     } catch (e) {
       console.warn('LocalStorage save failed:', e);
       // מציגה אזהרה גלויה למשתמש (במקום לבלוע את הכשל בשקט) - ראו _handleStorageWriteFailure
@@ -285,7 +305,51 @@ const DataService = {
   /**
    * טעינה מ-SharePoint REST API
    */
+  /* ---------- טעינת עמוד ---------- */
+  // העמוד קורא עשרות קבצים, רובם אחד אחרי השני וחלקם כמה פעמים. בתחילת הטעינה מבקשים מראש ובמקביל את הקבצים
+  // שהעמוד קרא בפעם הקודמת, ועד סוף הטעינה קריאה חוזרת לאותו קובץ מקבלת את אותה תשובה.
+  _pass: null,
+  // רשימות שקוראים, משנים וכותבים בחזרה: מקבלות את התשובה המוקדמת פעם אחת בלבד, ואז נקראות שוב מהשרת
+  _passOnce: /Requests_|Stacked|hipokEntries|hipokImportedIds|pendingImport|notifications/,
+  beginPageLoad(keys) {
+    if (CONFIG.DATA_SOURCE !== 'sharepoint' || !this._isRemote()) return;
+    this._pass = { cache: new Map(), read: new Set() };
+    keys.forEach(key => this._passStore(key, this._readShared(key)));
+    this._passTimer = setTimeout(() => this.endPageLoad(), 15000);
+  },
+  /** מסיימת את הטעינה ומחזירה את המפתחות שנקראו בה */
+  endPageLoad() {
+    clearTimeout(this._passTimer);
+    const read = this._pass ? Array.from(this._pass.read) : [];
+    this._pass = null;
+    return read;
+  },
+  _passStore(key, promise) {
+    promise.catch(() => {});
+    this._pass.cache.set(key, { gen: this._writeGen[key] || 0, at: Date.now(), promise });
+  },
+
   async _loadFromSharePoint(key) {
+    const pass = this._pass;
+    if (!pass) return this._readShared(key);
+    pass.read.add(key);
+    const once = this._passOnce.test(key) && !key.endsWith('_published');   // מה שהופץ רק נקרא
+    const hit = pass.cache.get(key);
+    if (hit) {
+      if (once) pass.cache.delete(key);
+      const unchanged = hit.gen === (this._writeGen[key] || 0) && Date.now() - hit.at < 15000 && !this.hasPendingWrite(key);
+      if (unchanged) {
+        const value = await hit.promise;
+        if (!this.readFailed(key)) return this._clone(value);
+      }
+      pass.cache.delete(key);
+    }
+    const promise = this._readShared(key);
+    if (!once && this._pass === pass) this._passStore(key, promise);
+    return this._clone(await promise);
+  },
+
+  async _readShared(key) {
     // כמה קוראים של אותו מפתח באותו רגע (רענון, טעינה, בדיקות) מצטרפים לקריאה אחת במקום להוריד את אותו קובץ כמה פעמים.
     // רק אם בינתיים לא נכתב המפתח הזה (אחרת לכל קורא מגיע הערך המעודכן לפי הכללים שלו)
     const gen = this._writeGen[key] || 0;
@@ -357,7 +421,7 @@ const DataService = {
           // fetchTableData בכל מקום; בלי הכתיבה הזו, שליפה מוצלחת מ-SharePoint הייתה נשארת
           // "תקועה" רק ב-_cache הזמני (נמחק ברענון עמוד) ואף פעם לא נראית לקוד שקורא ישירות
           // מ-localStorage - כלומר נתונים ששמור מכשיר אחר היו "נעלמים" עד לכתיבה מקומית מפורשת.
-          try { localStorage.setItem(key, JSON.stringify(data)); } catch (e) {}
+          if (!this._isBigKey(key)) { try { localStorage.setItem(key, JSON.stringify(data)); } catch (e) {} }
           return data;
         }
 
@@ -387,6 +451,8 @@ const DataService = {
 
   /** האם יש כתיבה של הקובץ כולו שעוד בדרך לשרת או בתור ניסיון חוזר */
   hasPendingWrite(key) {
+    // בלי שרת (עותק מקומי) אין מה להמתין לו: תור שנשאר מגרסה קודמת לעולם לא נשלח, ובלי זה הוא חוסם את השמירה
+    if (!this._isRemote()) return false;
     return Object.prototype.hasOwnProperty.call(this._inflight, key) || Object.prototype.hasOwnProperty.call(this._syncQueue, key);
   },
 
@@ -420,7 +486,7 @@ const DataService = {
    * (עותק שלם שנשלח אחר כך מהתור היה דורס את מה שאחרים כתבו בינתיים.)
    */
   async writeServer(key, data) {
-    try { localStorage.setItem(key, JSON.stringify(data)); } catch (e) {
+    try { if (!this._isBigKey(key)) localStorage.setItem(key, JSON.stringify(data)); } catch (e) {
       if (typeof window !== 'undefined' && typeof window._handleStorageWriteFailure === 'function') window._handleStorageWriteFailure(e);
     }
     if (!this._isRemote()) return true;
@@ -484,8 +550,27 @@ const DataService = {
    * הישנה (ניסיון קריאה לכל מפתח).
    * @returns {Promise<Set<string>|null>}
    */
+  /**
+   * גודל קובץ נתונים בשרת בלי להוריד את התוכן. 0 = אין קובץ, null = לא ניתן לדעת.
+   * בקשה לקובץ בודד (לא רשימת התיקייה): רשימת תיקייה ב-SharePoint נכשלת כשיש בה אלפי קבצים.
+   */
+  async getRemoteSize(key) {
+    if (!this._isRemote() || this._isSharePointDisabled()) return null;
+    try {
+      const path = this._encodeSpPath(CONFIG.SHAREPOINT.FOLDER_PATH + '/' + key + '.txt');
+      const url = `${CONFIG.SHAREPOINT.SITE_URL}/_api/web/GetFileByServerRelativeUrl('${path}')?$select=Exists,Length`;
+      const res = await this._fetch(url, { method: 'GET', headers: { 'Accept': 'application/json;odata=verbose' }, credentials: 'same-origin', cache: 'no-store' });
+      if (res.status === 404) return 0;
+      if (!res.ok) return /FileNotFound|does not exist|-2130575338|-2147024894/i.test(await res.text()) ? 0 : null;
+      const d = (await this._readJson(res)).d || {};
+      return d.Exists === false ? 0 : (Number(d.Length) || 0);
+    } catch (e) {
+      return null;
+    }
+  },
+
   async listRemoteKeys() {
-    if (CONFIG.DATA_SOURCE !== 'sharepoint' || this._isSharePointDisabled()) return null;
+    if (CONFIG.DATA_SOURCE !== 'sharepoint' || this._isLocalCopy() || this._isSharePointDisabled()) return null;
     try {
       const folder = CONFIG.SHAREPOINT.FOLDER_PATH;
       let url = `${CONFIG.SHAREPOINT.SITE_URL}/_api/web/GetFolderByServerRelativeUrl('${this._encodeSpPath(folder)}')/Files?$select=Name&$top=5000`;
@@ -859,7 +944,7 @@ const DataService = {
     // מפתחות מקומיים-בלבד במובהק (העדפות תצוגה של המכשיר/הדפדפן הזה) - אין טעם/משמעות
     // להעלות אותם לשרת המשותף.
     const EXCLUDE_KEYS = new Set([this._syncQueueKey, 'sidebar_collapsed']);
-    const keys = Object.keys(localStorage).filter(k => !EXCLUDE_KEYS.has(k));
+    const keys = Object.keys(localStorage).filter(k => !EXCLUDE_KEYS.has(k) && !k.startsWith('pakadex_warm_'));
 
     const failed = [];
     let ok = 0;
@@ -878,3 +963,7 @@ const DataService = {
 // שחזור תור הסנכרון מרענון קודם - מיד בטעינה (לא רק ב-startAutoSync שרץ ב-onload): קריאה שמתחילה לפני כן חייבת
 // לדעת אילו מפתחות עדיין ממתינים לשרת, וכתיבה שנכשלת לפני כן לא יכולה לקצר את רשימת המפתחות השמורה.
 try { DataService._syncQueue = DataService._loadQueue(); } catch (e) { DataService._syncQueue = {}; }
+// עותקים מקומיים של קבצי גאנט שנשמרו בעבר מילאו את אחסון הדפדפן - מפנים אותם (קובץ שעוד ממתין לשליחה לשרת נשאר)
+try {
+  Object.keys(localStorage).filter(k => DataService._isBigKey(k) && !(k in DataService._syncQueue)).forEach(k => localStorage.removeItem(k));
+} catch (e) { /* ignore */ }

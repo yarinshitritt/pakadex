@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <link rel="icon" type="image/x-icon" href="favicon.ico">
-  <link rel="stylesheet" href="style.css?v=191">
-  <link rel="stylesheet" href="hipokim.css?v=191">
+  <link rel="stylesheet" href="style.css?v=217">
+  <link rel="stylesheet" href="hipokim.css?v=217">
   <title>PAKADEX - מענה רפואי</title>
 </head>
 <body>
@@ -87,20 +87,20 @@
 
   </div>
 
-  <script src="config.js?v=191"></script>
-  <script src="sharepointService.js?v=191"></script>
-  <script src="auth.js?v=191"></script>
-  <script src="script.js?v=191"></script>
-  <script src="timepicker.js?v=191"></script>
+  <script src="config.js?v=217"></script>
+  <script src="sharepointService.js?v=217"></script>
+  <script src="auth.js?v=217"></script>
+  <script src="script.js?v=217"></script>
+  <script src="timepicker.js?v=217"></script>
 
   <script>
     const ALL_HIPOK_COLORS = ['bg-esuk', 'bg-hirg', 'bg-pikud', 'bg-tazam', 'bg-maphat'];
 
     function toggleColorMenu(btn) {
-      document.querySelectorAll('.color-menu.show').forEach(menu => {
-         if (menu !== btn.nextElementSibling) menu.classList.remove('show');
+      const menu = btn.closest('.cell-wrapper').querySelector('.color-menu');
+      document.querySelectorAll('.color-menu.show').forEach(other => {
+         if (other !== menu) other.classList.remove('show');
       });
-      const menu = btn.nextElementSibling;
       menu.classList.toggle('show');
     }
 
@@ -115,6 +115,42 @@
       if (typeof _recordUndoChange === 'function') _recordUndoChange();
       if (typeof currentWeek !== 'undefined' && typeof currentYear !== 'undefined') {
         updateHipokConflictHighlight(currentWeek, currentYear);
+      }
+    }
+
+    // מחיקת חיפוק: מנקה את המשבצת בטבלה וגם בגרסה שהופצה, כך שהוא יורד מיד מההקצאות של היחידה (בלי "הפץ שינויים").
+    // רק המשבצת הזו משתנה בגרסה שהופצה - שינויים אחרים שעוד לא הופצו נשארים כאלה.
+    let _hipokDeleteBusy = false;
+    async function deleteHipokCell(btn) {
+      if (_hipokDeleteBusy || isReadOnlyMode()) return;
+      const wrapper = btn.closest('.cell-wrapper');
+      const index = Array.from(document.querySelectorAll('#hipoktable .cell-wrapper')).indexOf(wrapper);
+      const week = currentWeek, year = currentYear;
+      if (index < 0 || _gridShownFor['hipoktable'] !== week + '_' + year) return;
+      if (!confirm('למחוק את החיפוק? הוא יימחק מהטבלה ומההקצאות של היחידה.')) return;
+      _hipokDeleteBusy = true;
+      try {
+        const pubKey = getStorageKey('hipoktable', week, year) + '_published';
+        const published = await fetchTableData(pubKey);
+        if (_readFailedStrict(pubKey)) { _warnReadFailed(); return; }
+        if (week !== currentWeek || year !== currentYear) return;
+
+        wrapper.querySelector('.task-input').value = '';
+        wrapper.querySelectorAll('.time-input, .time-part').forEach(el => { el.value = ''; });
+        wrapper.className = 'cell-wrapper';
+        const saveDraft = saveHipokData();   // קורא את הטבלה מיד, לפני כל המתנה
+        const fields = ['task_' + index, 'time_' + index, 'color_' + index];
+        if (published && fields.some(f => published[f])) {
+          const next = Object.assign({}, published);
+          fields.forEach(f => { next[f] = ''; });
+          await persist(pubKey, next);
+        }
+        await saveDraft;
+        if (typeof _recordUndoChange === 'function') _recordUndoChange();
+        await updateHipokConflictHighlight(week, year);
+        if (typeof updatePublishIndicator === 'function') updatePublishIndicator();
+      } finally {
+        _hipokDeleteBusy = false;
       }
     }
 
@@ -189,6 +225,7 @@
                  <div class="color-option bg-maphat" onclick="setCellColor(this, 'bg-maphat')" title="מפח״ט (כתום)"></div>
                  <div class="color-option bg-clear" onclick="setCellColor(this, '')" title="נקה צבע">✕</div>
               </div>
+              <button type="button" class="hipok-cell-delete" onclick="deleteHipokCell(this)" title="מחק חיפוק"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 10v6M14 10v6"/></svg></button>
               <textarea class="task-input" placeholder=""></textarea>
               <div class="time-range-wrap">
                 <input type="text" class="time-part time-part-from clock24" readonly autocomplete="off" inputmode="none" placeholder="--:--" maxlength="5">
@@ -388,6 +425,14 @@
       if (typeof currentWeek !== 'undefined' && typeof currentYear !== 'undefined') {
         updateHipokConflictHighlight(currentWeek, currentYear);
       }
+    });
+
+    // כפתור המחיקה מופיע ברגע שמקלידים משהו במשבצת, לא רק אחרי הריענון הבא
+    document.addEventListener('input', (e) => {
+      const wrapper = e.target && e.target.closest ? e.target.closest('#hipoktable .cell-wrapper') : null;
+      if (!wrapper) return;
+      const task = wrapper.querySelector('.task-input'), time = wrapper.querySelector('.time-input');
+      wrapper.classList.toggle('has-content', !!((task && task.value) || (time && time.value)));
     });
 
     document.addEventListener('blur', (e) => {

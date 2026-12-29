@@ -324,3 +324,7 @@
   box-shadow: var(--shadow-sm, 0 1px 3px rgba(0,0,0,0.08));
 }
 /* conflict lanes + thick day separators: defined once in style.css (loaded before this file) */
+
+/* גובה שורה אחיד: בלי זה, שורה שכל הימים בה מכוסים בשיבוצים ארוכים (אין בה תיבת טקסט משלה)
+   מתכווצת, וטבלה עמוסה יוצאת נמוכה יותר מהאחרות ומשנה גודל משבוע לשבוע. */
+.shekem-table tbody tr { height: 30px; }
